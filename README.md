@@ -217,7 +217,7 @@ Rules, all enforced server side:
 
 ### Prerequisites
 - Python 3.13
-- Node.js 18 or newer
+- Node.js 22.12 or newer
 - PostgreSQL and Redis running locally (`brew install postgresql@16 redis`, then `brew services start postgresql@16 redis`)
 - Optional: a free Groq API key from [console.groq.com](https://console.groq.com) for AI analysis
 

@@ -14,7 +14,7 @@
     "recharts": "^3.10.1"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.1",
-    "vite": "^6.4.6"
+    "@vitejs/plugin-react": "^6.1.2",
+    "vite": "^8.4.4"
   }
 }
