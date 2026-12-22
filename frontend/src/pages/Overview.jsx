@@ -365,7 +365,7 @@ function PredictiveInsights({ timeseries, health }) {
   )
 }
 
-export default function Overview({ health, healthHistory, timeseries, anomalies, currentScenario, injectScenario, liveStats, recentLogs }) {
+export default function Overview({ health, healthHistory, timeseries, anomalies, currentScenario, injectScenario, liveStats, recentLogs, externalSession }) {
   const scenario = SCENARIOS[currentScenario] || SCENARIOS.normal
 
   const latency  = liveStats?.avgLatency  || 0
@@ -393,11 +393,22 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
     setDemoIdx(0)
   }, [])
 
+  const [scenarioError, setScenarioError] = useState('')
+  const applyScenario = useCallback(async scenario => {
+    setScenarioError('')
+    try {
+      await injectScenario(scenario)
+    } catch (error) {
+      stopDemo()
+      setScenarioError(error.message)
+    }
+  }, [injectScenario, stopDemo])
+
   const startDemo = useCallback(() => {
     setDemoRunning(true)
     setDemoIdx(0)
     setDemoCountdown(DEMO_DURATION)
-    injectScenario(DEMO_SEQUENCE[0])
+    void applyScenario(DEMO_SEQUENCE[0])
 
     let idx = 0
     let tick = DEMO_DURATION
@@ -410,7 +421,7 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
         tick = DEMO_DURATION
         setDemoIdx(idx)
         setDemoCountdown(DEMO_DURATION)
-        injectScenario(DEMO_SEQUENCE[idx])
+        void applyScenario(DEMO_SEQUENCE[idx])
         // Stop after full cycle
         if (idx === 0) {
           clearInterval(demoTickRef.current)
@@ -420,7 +431,7 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
         }
       }
     }, 1000)
-  }, [injectScenario])
+  }, [applyScenario])
 
   // Cleanup on unmount
   useEffect(() => () => { stopDemo() }, [stopDemo])
@@ -550,6 +561,7 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
           border: '1px solid var(--text-07)',
           display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
         }}>
+          {externalSession ? <p>Receiving external telemetry. Simulation is disabled for this session.</p> : <>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14 }}>
             <div style={{
               width: 7, height: 7, borderRadius: '50%', background: scenario.color,
@@ -604,7 +616,7 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
             {Object.entries(SCENARIOS).map(([key, s]) => {
               const active = currentScenario === key
               return (
-                <button key={key} onClick={() => { stopDemo(); injectScenario(key) }} style={{
+                <button key={key} onClick={() => { stopDemo(); void applyScenario(key) }} style={{
                   padding: '6px 14px', borderRadius: 20, fontSize: 11, fontWeight: 500,
                   border:     `1px solid ${active ? `${s.color}66` : 'var(--text-09)'}`,
                   background: active ? `${s.color}22` : 'transparent',
@@ -618,6 +630,8 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
               )
             })}
           </div>
+          {scenarioError && <p role="alert" style={{ color: '#f87171', fontSize: 12 }}>{scenarioError}</p>}
+          </>}
         </div>
       </div>
 
@@ -633,7 +647,7 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
       {/* Service Dependency Graph */}
       <div style={{ marginBottom: 44 }}>
         <SectionLabel>Service Dependency Map</SectionLabel>
-        <ServiceGraph health={health} />
+        {externalSession ? <p>Dependency relationships require distributed trace data.</p> : <ServiceGraph health={health} />}
       </div>
 
       {/* Health Heatmap */}

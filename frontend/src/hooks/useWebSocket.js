@@ -58,9 +58,17 @@ export function useWebSocket() {
   const [recentLogs,      setRecentLogs]      = useState([])
   const [liveStats,       setLiveStats]       = useState({ avgLatency: 0, errorRate: 0, rps: 0, maxLatency: 0 })
 
+  const currentScenarioRef = useRef(currentScenario)
+  currentScenarioRef.current = currentScenario
+
   // ── Demo mode: generate mock state every second ──────────────────────────
   const startDemoMode = useCallback(() => {
     if (isMock.current) return
+    logBuffer.current = []
+    setRecentLogs([])
+    setAnomalies([])
+    setAiAnalyses({})
+    setMockScenario(currentScenarioRef.current)
     isMock.current = true
     setDemoMode(true)
     setConnected(true)  // show as "Live" in sidebar
@@ -109,6 +117,13 @@ export function useWebSocket() {
     clearInterval(demoLoop.current)
     demoLoop.current = null
     logBuffer.current = []
+    setHealth({})
+    setHealthHistory([])
+    setTimeseries([])
+    setRecentLogs([])
+    setAnomalies([])
+    setAiAnalyses({})
+    setLiveStats({ avgLatency: 0, errorRate: 0, rps: 0, maxLatency: 0 })
   }, [])
 
   // ── Real backend fetch ────────────────────────────────────────────────────
@@ -131,7 +146,11 @@ export function useWebSocket() {
   useEffect(() => {
     const handleVisibilityChange = () => {isPageVisible.current = !document.hidden}
 
+    let reconnectTimer
+    let disposed = false
+
     function connect() {
+      if (disposed) return
       const socket = new WebSocket(WS_URL)
       ws.current = socket
 
@@ -156,22 +175,16 @@ export function useWebSocket() {
 
       socket.onclose = () => {
         if (!isCurrent()) return  // superseded by a newer socket — not a real disconnect
-        // In demo mode the demo loop owns the connected flag. A reconnect
-        // attempt that was already in flight when demo mode started fails
-        // later, and without this guard it flipped the sidebar to "Off"
-        // while the simulated feed was visibly running.
-        if (isMock.current) return
-        setConnected(false)
         if (!isMock.current) {
-          // Schedule demo fallback if not already running
-          if (!demoTimer.current) {
+          setConnected(false)
+          if (!demoTimer.current && !SESSION_ID.startsWith('live-')) {
             demoTimer.current = setTimeout(() => {
               startDemoMode()
               demoTimer.current = null
             }, DEMO_FALLBACK_MS)
           }
-          setTimeout(connect, 2000)
         }
+        reconnectTimer = setTimeout(connect, 2000)
       }
 
       socket.onerror = () => socket.close()
@@ -236,16 +249,18 @@ export function useWebSocket() {
     }
 
     // Start connection attempt immediately, demo fallback fires after DEMO_FALLBACK_MS
-    demoTimer.current = setTimeout(() => {
+    if (!SESSION_ID.startsWith('live-')) demoTimer.current = setTimeout(() => {
       startDemoMode()
       demoTimer.current = null
     }, DEMO_FALLBACK_MS)
-    connect()
+    reconnectTimer = setTimeout(connect, 0)
 
     document.addEventListener("visibilitychange",handleVisibilityChange)
 
     const interval = setInterval(fetchTimeseries, 10000)
     return () => {
+      disposed = true
+      clearTimeout(reconnectTimer)
       document.removeEventListener("visibilitychange",handleVisibilityChange)
       const socketToClose = ws.current
       ws.current = null  // marks socketToClose as stale before its async onclose fires
@@ -261,24 +276,24 @@ export function useWebSocket() {
 
   // ── Scenario injection ────────────────────────────────────────────────────
   const injectScenario = useCallback(async (scenario, intensity = 1.0) => {
-    logBuffer.current = []
-    setCurrentScenario(scenario)
-
     if (isMock.current) {
+      logBuffer.current = []
+      setCurrentScenario(scenario)
       setMockScenario(scenario)
       // Immediately reflect scenario in anomalies
       const anom = generateAnomalies()
       setAnomalies(anom)
-      if (anom.length > 0) setAiAnalyses(generateAiAnalyses(anom))
+      setAiAnalyses(generateAiAnalyses(anom))
       return
     }
-    try {
-      await fetch(`${API_URL}/api/scenario`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Session-Id': SESSION_ID },
-        body:    JSON.stringify({ scenario, intensity }),
-      })
-    } catch {}
+    const response = await fetch(`${API_URL}/api/scenario`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Id': SESSION_ID },
+      body: JSON.stringify({ scenario, intensity }),
+    })
+    if (!response.ok) throw new Error(`Scenario could not be applied (HTTP ${response.status}).`)
+    logBuffer.current = []
+    setCurrentScenario(scenario)
   }, [])
 
   const sendChat = useCallback(async (message, history) => {
@@ -318,6 +333,7 @@ export function useWebSocket() {
   return {
     connected, demoMode, health, healthHistory, anomalies, aiAnalyses,
     timeseries, currentScenario, recentLogs, liveStats,
+    externalSession: SESSION_ID.startsWith('live-'),
     injectScenario, sendChat, getIncidentReport,
   }
 }

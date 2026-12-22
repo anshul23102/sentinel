@@ -297,8 +297,8 @@ export default function ServiceGraph({ health }) {
         padding: '10px 18px', borderTop: '1px solid var(--text-05)',
         fontSize: 10, color: 'var(--text-20)', display: 'flex', gap: 16,
       }}>
-        <span>Particles = active request flow</span>
-        <span>Arrows = dependency direction</span>
+        <span>Particles = simulated request flow</span>
+        <span>Arrows = modeled dependency direction</span>
         <span>Node color = live health status</span>
       </div>
     </div>
