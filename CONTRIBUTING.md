@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Sentinel. This project is part of
 
 ### Prerequisites
 - Python 3.13
-- Node.js 18+
+- Node.js 22.12+
 - Free Groq API key at [console.groq.com](https://console.groq.com)
 
 ### Backend
