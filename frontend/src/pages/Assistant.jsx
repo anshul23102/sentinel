@@ -13,7 +13,7 @@ const STARTERS = [
   'What should I monitor proactively?',
 ]
 
-export default function Assistant({ getIncidentReport, anomalies }) {
+export default function Assistant({ getIncidentReport, anomalies, demoMode, sendChat }) {
   const [msgs, setMsgs]           = useState([{
     role: 'assistant',
     content: `Hi, I'm Sentinel AI.\n\nI have live visibility into all NexusCommerce API endpoints, current anomalies, error rates, and latency trends.\n\nAsk me anything about your system.`,
@@ -28,6 +28,8 @@ export default function Assistant({ getIncidentReport, anomalies }) {
   msgsRef.current                 = msgs
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [msgs, loading, streaming])
+
+  useEffect(() => () => abortRef.current?.abort(), [])
 
   const send = async (text) => {
     if (!text.trim() || loading || streaming) return
@@ -44,6 +46,17 @@ export default function Assistant({ getIncidentReport, anomalies }) {
       } catch {
         setMsgs(p => [...p, { role: 'assistant', content: 'Backend unreachable. Is the server running on :8000?', ts: new Date().toISOString() }])
       } finally { setLoading(false) }
+      return
+    }
+
+    if (demoMode) {
+      setLoading(true)
+      try {
+        const result = await sendChat(text, [])
+        setMsgs(p => [...p, { role: 'assistant', content: 'Offline demo: ' + result.response, ts: new Date().toISOString() }])
+      } finally {
+        setLoading(false)
+      }
       return
     }
 
