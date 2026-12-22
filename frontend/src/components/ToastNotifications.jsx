@@ -1,10 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-
-const TYPE_CONFIG = {
-  cascade_failure: { label: 'Cascade',  icon: '⚡', color: '#f87171', bg: 'rgba(248,113,113,0.12)', border: 'rgba(248,113,113,0.35)' },
-  latency_spike:   { label: 'Latency',  icon: '⏱', color: '#fbbf24', bg: 'rgba(251,191,36,0.1)',   border: 'rgba(251,191,36,0.3)'  },
-  error_surge:     { label: 'Errors',   icon: '🔴', color: '#f87171', bg: 'rgba(248,113,113,0.12)', border: 'rgba(248,113,113,0.35)' },
-}
+import { anomalyType, isOpen } from '../anomalyTypes'
 
 export default function ToastNotifications({ anomalies }) {
   const [toasts, setToasts]   = useState([])
@@ -18,6 +13,7 @@ export default function ToastNotifications({ anomalies }) {
     const key = `${latest.detected_at}-${latest.endpoint}`
     if (seenIds.current.has(key)) return
     seenIds.current.add(key)
+    if (!isOpen(latest)) return
 
     // Only show critical or if error_surge on important endpoints
     if (latest.severity !== 'critical' && latest.anomaly_type !== 'cascade_failure') return
@@ -42,7 +38,7 @@ export default function ToastNotifications({ anomalies }) {
       zIndex: 200,
     }}>
       {toasts.map((t, i) => {
-        const cfg = TYPE_CONFIG[t.anomaly_type] || TYPE_CONFIG.error_surge
+        const cfg = anomalyType(t.anomaly_type)
         return (
           <div
             key={t._tid}

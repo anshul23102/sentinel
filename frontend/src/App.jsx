@@ -9,6 +9,7 @@ import WelcomeModal from './components/WelcomeModal'
 import SparkField from './components/SparkField'
 import ToastNotifications from './components/ToastNotifications'
 import { Moon, Pointer, Sun } from 'lucide-react'
+import { isOpen } from './anomalyTypes'
 function getInitialTheme() {
   if (typeof window === 'undefined') return 'dark'
   const saved = window.localStorage.getItem('sentinel-theme')
@@ -163,7 +164,7 @@ export default function App() {
         backgroundSize: '52px 52px',
       }} />
 
-      <Sidebar page={page} setPage={setPage} anomalyCount={ws.anomalies.length} connected={ws.connected} demoMode={ws.demoMode} health={ws.health} />
+      <Sidebar page={page} setPage={setPage} anomalyCount={ws.anomalies.filter(isOpen).length} connected={ws.connected} demoMode={ws.demoMode} health={ws.health} />
 
       <AlertBanner health={ws.health} />
 

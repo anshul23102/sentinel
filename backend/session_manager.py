@@ -23,6 +23,16 @@ IDLE_TIMEOUT = 300  # 5 min with zero WebSocket connections before reaping
 # this is the backstop.
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "500"))
 
+# Session ids starting with this prefix are "real data" sessions: nothing in
+# them is ever simulated. They exist to be fed through POST /api/ingest by an
+# actual service, so the synthetic traffic generator must never run for them.
+LIVE_SESSION_PREFIX = "live-"
+
+
+def is_live_session(sid: str) -> bool:
+    return sid.startswith(LIVE_SESSION_PREFIX)
+
+
 _sessions: dict[str, dict] = {}  # sid -> {"tasks": [Task], "connections": int, "last_active": float}
 
 
@@ -90,6 +100,12 @@ async def reaper_loop(cleanup_fn, poll_interval: float = 30) -> None:
                     t.cancel()
                 del _sessions[sid]
                 await cleanup_fn(sid)
+
+
+def in_use(sid: str, within: float = 60) -> bool:
+    """Whether this worker has served the session recently."""
+    entry = _sessions.get(sid)
+    return bool(entry) and (entry["connections"] > 0 or time.time() - entry["last_active"] < within)
 
 
 def active_session_count() -> int:

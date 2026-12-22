@@ -68,11 +68,27 @@ async def test_prune_old_logs_only_affects_the_given_session(sid):
 
 
 @pytest.mark.asyncio
-async def test_seasonal_bucket_upsert_and_read(sid):
-    await db.upsert_seasonal_bucket(sid, "/api/test", 1, 100.0, 0.01, 30.0)
-    await db.upsert_seasonal_bucket(sid, "/api/test", 1, 150.0, 0.02, 25.0)  # same bucket, should overwrite
-    history = await db.get_seasonal_history(sid, "/api/test", limit=10)
-    assert history == [150.0]
+async def test_seasonal_buckets_upsert_read_and_prune(sid):
+    await db.upsert_seasonal_buckets(sid, 1, [("/api/test", 100.0, 0.01, 30.0)])
+    await db.upsert_seasonal_buckets(sid, 1, [("/api/test", 150.0, 0.02, 25.0)])  # same bucket, overwritten
+    await db.upsert_seasonal_buckets(sid, 2, [("/api/test", 90.0, 0.0, 40.0)])
+    assert await db.get_traffic_history(sid, "/api/test", 10) == [(1, 25.0), (2, 40.0)]
+    await db.prune_old_buckets(sid, 2)
+    assert await db.get_traffic_history(sid, "/api/test", 10) == [(2, 40.0)]
+
+
+@pytest.mark.asyncio
+async def test_resolving_marks_only_open_incidents_of_that_endpoint_and_type(sid):
+    def anomaly(kind, endpoint="/api/a"):
+        return {"detected_at": "2026-01-01T00:00:00", "anomaly_type": kind, "severity": "warning",
+                "endpoint": endpoint, "description": "test"}
+    hit = await db.insert_anomaly(sid, anomaly("latency_spike"))
+    await db.insert_anomaly(sid, anomaly("traffic_drop"))
+    await db.insert_anomaly(sid, anomaly("latency_spike", "/api/b"))
+    assert await db.resolve_anomalies(sid, "/api/a", ["latency_spike"], "2026-01-01T00:05:00") == [hit]
+    assert await db.resolve_anomalies(sid, "/api/a", ["latency_spike"], "2026-01-01T00:09:00") == []
+    ended = {a["id"]: a["resolved_at"] for a in await db.get_recent_anomalies(sid)}
+    assert ended[hit] == "2026-01-01T00:05:00" and list(ended.values()).count(None) == 2
 
 
 @pytest.mark.asyncio
@@ -84,13 +100,13 @@ async def test_delete_session_data_removes_everything(sid):
         "root_cause_chain": [], "suggested_fix": "",
     }
     await db.insert_anomaly(sid, anomaly)
-    await db.upsert_seasonal_bucket(sid, "/api/test", 1, 100.0, 0.01, 30.0)
+    await db.upsert_seasonal_buckets(sid, 1, [("/api/test", 100.0, 0.01, 30.0)])
 
     await db.delete_session_data(sid)
 
     assert await db.get_recent_logs(sid, limit=10) == []
     assert await db.get_recent_anomalies(sid, limit=10) == []
-    assert await db.get_seasonal_history(sid, "/api/test", limit=10) == []
+    assert await db.get_traffic_history(sid, "/api/test", 10) == []
 
 
 @pytest.mark.asyncio

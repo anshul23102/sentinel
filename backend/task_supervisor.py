@@ -45,6 +45,20 @@ class TaskRecord:
     _shutting_down: bool = False
 
 
+async def _cancel_until_done(tasks: list[asyncio.Task], retry_after: float = 1.0) -> None:
+    """Cancel tasks and wait for them to end. One request is not always enough:
+    a library that a task is waiting in can absorb the CancelledError, the task
+    then carries on with its loop, and waiting for it would never return."""
+    pending = {t for t in tasks if not t.done()}
+    while pending:
+        for task in pending:
+            task.cancel()
+        ended, pending = await asyncio.wait(pending, timeout=retry_after)
+        for task in ended:
+            if not task.cancelled():
+                task.exception()    # mark as seen; the supervisor already logged it
+
+
 class TaskSupervisor:
     """
     Supervises long-running background tasks with automatic restart on failure.
@@ -182,8 +196,7 @@ class TaskSupervisor:
             return
         record._shutting_down = True
         if record.task is not None and not record.task.done():
-            record.task.cancel()
-            await asyncio.gather(record.task, return_exceptions=True)
+            await _cancel_until_done([record.task])
 
     async def shutdown(self) -> None:
         """
@@ -207,15 +220,11 @@ class TaskSupervisor:
                 if record.task is not None and not record.task.done():
                     tasks_to_cancel.append(record.task)
                     logger.info("Cancelling task: %s", name)
-                    record.task.cancel()
         
         # Await all cancellations
         if tasks_to_cancel:
             logger.info("Waiting for %d tasks to cancel...", len(tasks_to_cancel))
-            await asyncio.gather(
-                *tasks_to_cancel,
-                return_exceptions=True,
-            )
+            await _cancel_until_done(tasks_to_cancel)
         
         # Verify no orphan tasks remain
         async with self._lock:

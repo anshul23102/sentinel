@@ -2,49 +2,70 @@ import pytest
 import state
 
 
+async def _push(sid, endpoint, latencies, at, status=200):
+    await state.push_batch(sid, at, {endpoint: [(v, status) for v in latencies]}, {endpoint: [1.0, 0.0, 1.0]}, int(at // 15))
+
+
 @pytest.mark.asyncio
-async def test_window_is_time_based_not_sample_count_based(sid):
-    """Regression test for a real bug found while merging upstream PR #76
-    (independently confirmed here): a count-capped window means '60 seconds'
-    only holds true at exactly ~1 req/s. At this system's actual traffic
-    weights, a busy endpoint's 60-sample window covered as little as ~8
-    real seconds and a quiet endpoint's covered ~100 — a 12x disparity in
-    what 'recent history' meant per endpoint. Fixed by switching to a
-    wall-clock-bounded window (a Redis sorted set), verified here with an
-    explicit fake clock rather than relying on real elapsed time."""
-    key = state.latency_key(sid, "/api/test")
+async def test_window_is_time_bounded_not_count_bounded(sid, monkeypatch):
     base = 1_000_000.0
+    for i in range(10):
+        await _push(sid, "/api/test", [float(10 * i + k) for k in range(10)], base + i * 0.5)
+    monkeypatch.setattr(state, "now", lambda: base + 5.0)
+    latencies, statuses = (await state.get_windows(sid, ["/api/test"]))["/api/test"]
+    assert sorted(latencies) == [float(v) for v in range(100)] and statuses == [200.0] * 100
 
-    # Simulate a busy endpoint: 100 requests within the same 5-second span
-    # (well inside the 60s window) — a count cap would have evicted the
-    # first 40 of these; a time-based window must keep all of them.
-    for i in range(100):
-        await state.push_window(sid, key, float(i), "/api/test", now=base + i * 0.05)
-    window = await state.get_window(key, now=base + 5.0)
-    assert len(window) == 100  # nothing evicted — all within WINDOW_SECONDS
+    later = base + 70.0
+    await _push(sid, "/api/test", [999.0], later)
+    monkeypatch.setattr(state, "now", lambda: later)
+    assert (await state.get_windows(sid, ["/api/test"]))["/api/test"][0] == [999.0]
 
-    # Now push one more sample well past 60s after the LAST burst entry
-    # (base + 4.95) — everything from the burst should be evicted as stale,
-    # regardless of how many samples they were.
-    later = base + 4.95 + 65.0
-    await state.push_window(sid, key, 999.0, "/api/test", now=later)
-    window = await state.get_window(key, now=later)
-    assert window == [999.0]
+
+@pytest.mark.asyncio
+async def test_a_quiet_endpoint_does_not_show_stale_samples(sid, monkeypatch):
+    await _push(sid, "/api/test", [5.0], 1_000_000.0)
+    monkeypatch.setattr(state, "now", lambda: 1_000_061.0)
+    assert await state.get_windows(sid, ["/api/test"]) == {"/api/test": ([], [])}
+
+
+@pytest.mark.asyncio
+async def test_equal_values_in_one_tick_are_all_kept(sid, monkeypatch):
+    monkeypatch.setattr(state, "now", lambda: 1_000_000.0)
+    await _push(sid, "/api/test", [70.0] * 25, 1_000_000.0)
+    assert len((await state.get_windows(sid, ["/api/test"]))["/api/test"][0]) == 25
 
 
 @pytest.mark.asyncio
 async def test_known_endpoints_tracked_per_session(sid):
-    await state.push_window(sid, state.latency_key(sid, "/api/a"), 1.0, "/api/a")
-    await state.push_window(sid, state.latency_key(sid, "/api/b"), 1.0, "/api/b")
-    endpoints = await state.get_known_endpoints(sid)
-    assert set(endpoints) == {"/api/a", "/api/b"}
+    await _push(sid, "/api/a", [1.0], 1_000_000.0)
+    await _push(sid, "/api/b", [1.0], 1_000_000.0)
+    assert set(await state.get_known_endpoints(sid)) == {"/api/a", "/api/b"}
+    assert await state.get_known_endpoints(sid + "-other") == []
 
 
 @pytest.mark.asyncio
-async def test_known_endpoints_isolated_between_sessions(sid):
-    other = sid + "-other"
-    await state.push_window(sid, state.latency_key(sid, "/api/a"), 1.0, "/api/a")
-    assert await state.get_known_endpoints(other) == []
+async def test_buckets_add_up_and_missing_ones_read_as_zero(sid):
+    await _push(sid, "/api/a", [10.0, 20.0], 1_500.0)
+    await _push(sid, "/api/a", [30.0], 1_501.0, status=500)
+    got = await state.get_buckets(sid, 100, ["/api/a", "/api/silent"])
+    assert got["/api/a"] == {"latency": 60.0, "errors": 1.0, "requests": 3.0}
+    assert got["/api/silent"]["requests"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_only_one_worker_holds_a_lease_and_it_can_be_taken_over(sid, monkeypatch):
+    monkeypatch.setattr(state, "WORKER_ID", "worker-a")
+    assert await state.hold_lease(sid, "job") and await state.hold_lease(sid, "job")
+    monkeypatch.setattr(state, "WORKER_ID", "worker-b")
+    assert not await state.hold_lease(sid, "job")
+    await state.get_client().delete(state._k(sid, "lease", "job"))   # worker-a died, its lease ran out
+    assert await state.hold_lease(sid, "job")
+
+
+@pytest.mark.asyncio
+async def test_a_claim_is_granted_once(sid):
+    assert await state.claim(sid, "bucket:7")
+    assert not await state.claim(sid, "bucket:7")
 
 
 @pytest.mark.asyncio

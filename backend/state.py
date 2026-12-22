@@ -8,14 +8,15 @@ REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
 WINDOW_MAXLEN  = 60     # tick count cap for the feature window (already one
                         # push per second, so this is already time-aligned)
-WINDOW_SECONDS = 60     # wall-clock span for the raw per-request latency/error
-                        # windows — see push_window's docstring for why this
-                        # has to be time-based, not sample-count-based
+WINDOW_SECONDS = 60     # wall-clock span of the raw latency/status windows
 SESSION_TTL    = 1800   # 30 min — every session key gets this TTL refreshed on
                         # write, so an abandoned session's Redis footprint
                         # self-cleans even if the reaper task's cancel logic
                         # ever has a bug. Defense in depth, not the primary
                         # cleanup mechanism.
+
+LEASE_SECONDS = 10
+WORKER_ID = uuid.uuid4().hex
 
 _client: redis.Redis | None = None
 
@@ -34,56 +35,121 @@ def latency_key(sid: str, endpoint: str) -> str:
 def error_key(sid: str, endpoint: str) -> str:
     return _k(sid, "win", "errors", endpoint)
 
-async def push_window(sid: str, key: str, value: float, endpoint: str, now: float | None = None) -> None:
-    """Append to a WALL-CLOCK-bounded sliding window (a Redis sorted set,
-    score = timestamp), tracking the endpoint so health snapshots can
-    enumerate every endpoint this session has ever reported.
+def now() -> float:
+    """The detector's clock. One place, so an evaluation can simulate time."""
+    return time.time()
 
-    This used to be a count-capped list (last 60 SAMPLES). That only means
-    "last 60 seconds" at exactly ~1 req/s — this system's endpoints range
-    from ~0.6 to ~7.5 req/s by traffic weight, so a count cap gave some
-    endpoints an ~8 second window and others ~100 seconds for the identical
-    "60s sliding window" the whole detector assumes. A time-based window
-    means 60 seconds actually means 60 seconds, for every endpoint.
+async def push_batch(sid: str, at: float, batches: dict[str, list[tuple[float, int]]],
+                     features: dict[str, list[float]], bucket: int) -> None:
+    """Store one whole tick, for every endpoint in it, in a single round trip.
+    `batches` maps endpoint -> [(latency_ms, status_code)]; `features` maps
+    endpoint -> [avg_latency, error_rate, requests]. Also adds the tick to the
+    endpoint's current time bucket, which feeds the seasonal traffic layer.
 
-    Members must be unique for a sorted set (ZADD would silently collapse
-    two identical values landing in the same instant), so each entry is
-    tagged with a random suffix and stripped back off on read.
-    """
-    now = now if now is not None else time.time()
-    c = get_client()
-    member = f"{value}:{uuid.uuid4().hex}"
-    async with c.pipeline(transaction=True) as pipe:
-        pipe.zadd(key, {member: now})
-        pipe.zremrangebyscore(key, 0, now - WINDOW_SECONDS)
-        pipe.expire(key, SESSION_TTL)
-        pipe.sadd(_k(sid, "known_endpoints"), endpoint)
+    Windows are sorted sets scored by time, so "the last 60 seconds" means that
+    for a busy endpoint and a quiet one alike. Members need a unique suffix, or
+    two equal latencies in the same instant would collapse into one."""
+    if not batches:
+        return
+    async with get_client().pipeline(transaction=True) as pipe:
+        for endpoint, entries in batches.items():
+            tag = uuid.uuid4().hex
+            for key, position in ((latency_key(sid, endpoint), 0), (error_key(sid, endpoint), 1)):
+                pipe.zadd(key, {f"{entry[position]}:{tag}{i}": at for i, entry in enumerate(entries)})
+                pipe.zremrangebyscore(key, 0, at - WINDOW_SECONDS)
+                pipe.expire(key, SESSION_TTL)
+            feature_key = _k(sid, "win", "features", endpoint)
+            pipe.rpush(feature_key, json.dumps(features[endpoint]))
+            pipe.ltrim(feature_key, -WINDOW_MAXLEN, -1)
+            pipe.expire(feature_key, SESSION_TTL)
+            bucket_key = _k(sid, "bucket", str(bucket), endpoint)
+            pipe.hincrbyfloat(bucket_key, "latency", sum(e[0] for e in entries))
+            pipe.hincrby(bucket_key, "errors", sum(1 for e in entries if e[1] >= 400))
+            pipe.hincrby(bucket_key, "requests", len(entries))
+            pipe.expire(bucket_key, 600)
+        pipe.sadd(_k(sid, "known_endpoints"), *batches)
         pipe.expire(_k(sid, "known_endpoints"), SESSION_TTL)
         await pipe.execute()
 
-async def get_window(key: str, now: float | None = None) -> list[float]:
-    now = now if now is not None else time.time()
-    c = get_client()
-    # Evict on read too — a quiet endpoint with no recent writes would
-    # otherwise keep showing stale samples past WINDOW_SECONDS forever.
-    await c.zremrangebyscore(key, 0, now - WINDOW_SECONDS)
-    raw = await c.zrange(key, 0, -1)
-    return [float(member.rsplit(":", 1)[0]) for member in raw]
+async def get_windows(sid: str, endpoints: list[str]) -> dict[str, tuple[list[float], list[float]]]:
+    """(latencies, status codes) of the last WINDOW_SECONDS for many endpoints
+    in one round trip."""
+    since = f"({now() - WINDOW_SECONDS}"
+    async with get_client().pipeline(transaction=False) as pipe:
+        for endpoint in endpoints:
+            pipe.zrangebyscore(latency_key(sid, endpoint), since, "+inf")
+            pipe.zrangebyscore(error_key(sid, endpoint), since, "+inf")
+        raw = await pipe.execute()
+    values = [[float(m.rsplit(":", 1)[0]) for m in members] for members in raw]
+    return {ep: (values[2 * i], values[2 * i + 1]) for i, ep in enumerate(endpoints)}
+
+async def get_buckets(sid: str, bucket: int, endpoints: list[str]) -> dict[str, dict]:
+    """Totals of one time bucket. An endpoint with no traffic reads as zeros,
+    which is exactly the signal a traffic-drop check needs."""
+    async with get_client().pipeline(transaction=False) as pipe:
+        for endpoint in endpoints:
+            pipe.hgetall(_k(sid, "bucket", str(bucket), endpoint))
+        raw = await pipe.execute()
+    return {ep: {k: float(r.get(k, 0)) for k in ("latency", "errors", "requests")} for ep, r in zip(endpoints, raw)}
+
+async def load_models(sid: str, kind: str, endpoints: list[str]) -> dict[str, dict | None]:
+    """Detector state per endpoint; `kind` is "requests" or "traffic"."""
+    if not endpoints:
+        return {}
+    raw = await get_client().mget([_k(sid, "model", kind, ep) for ep in endpoints])
+    return {ep: json.loads(r) if r else None for ep, r in zip(endpoints, raw)}
+
+async def save_models(sid: str, kind: str, models: dict[str, dict]) -> None:
+    if not models:
+        return
+    async with get_client().pipeline(transaction=True) as pipe:
+        for endpoint, model in models.items():
+            pipe.set(_k(sid, "model", kind, endpoint), json.dumps(model, separators=(",", ":")), ex=SESSION_TTL)
+        await pipe.execute()
+
+def session_lock(sid: str):
+    """Detector state is read, updated and written back, so two batches of the
+    same session must not interleave, even when they land on different workers."""
+    return get_client().lock(_k(sid, "lock"), timeout=15, blocking_timeout=10)
+
+async def claim(sid: str, name: str, ttl: int = 600) -> bool:
+    """True for exactly one caller, across all workers, per `name`."""
+    return bool(await get_client().set(_k(sid, "claim", name), WORKER_ID, nx=True, ex=ttl))
+
+# Takes the lease if it is free, renews it if we hold it; atomic in Redis.
+_LEASE = """
+local owner = redis.call('get', KEYS[1])
+if not owner or owner == ARGV[1] then
+  redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return 1
+end
+return 0
+"""
+
+async def hold_lease(sid: str, name: str, ttl: int = LEASE_SECONDS) -> bool:
+    """Whether THIS worker should run a session's background job right now.
+    With several workers, each may have started the same session's loops; only
+    the lease holder does the work, and another takes over if it dies."""
+    return bool(await get_client().eval(_LEASE, 1, _k(sid, "lease", name), WORKER_ID, ttl))
+
+# Redis pub/sub ignores the logical database number, so the channel names it:
+# otherwise a test run would talk to a development server on the same Redis.
+EVENT_CHANNEL = f"sentinel:events:{redis.connection.parse_url(REDIS_URL).get('db', 0)}"
+
+async def publish_event(sid: str, message: dict) -> None:
+    await get_client().publish(EVENT_CHANNEL, json.dumps({"sid": sid, "message": message}, default=str))
+
+async def events():
+    """Every event published by any worker, as (sid, message)."""
+    async with get_client().pubsub(ignore_subscribe_messages=True) as pubsub:
+        await pubsub.subscribe(EVENT_CHANNEL)
+        async for raw in pubsub.listen():
+            event = json.loads(raw["data"])
+            yield event["sid"], event["message"]
 
 async def get_known_endpoints(sid: str) -> list[str]:
     c = get_client()
     return list(await c.smembers(_k(sid, "known_endpoints")))
-
-async def push_feature_row(sid: str, endpoint: str, row: list[float]) -> None:
-    """One row per tick: [avg_latency, error_rate, req_count] — the feature
-    vector the multivariate (Isolation Forest) detector trains and scores on."""
-    c = get_client()
-    key = _k(sid, "win", "features", endpoint)
-    async with c.pipeline(transaction=True) as pipe:
-        pipe.rpush(key, json.dumps(row))
-        pipe.ltrim(key, -WINDOW_MAXLEN, -1)
-        pipe.expire(key, SESSION_TTL)
-        await pipe.execute()
 
 async def get_feature_window(sid: str, endpoint: str) -> list[list[float]]:
     c = get_client()
@@ -129,10 +195,10 @@ async def set_scenario(sid: str, name: str, intensity: float, start_time: float)
         pipe.expire(_k(sid, "scenario", "start_time"), SESSION_TTL)
         await pipe.execute()
 
-async def touch_session(sid: str) -> None:
-    """Refresh the last-active heartbeat used by the reaper to find idle sessions."""
+async def touch_session(sid: str, ttl: int = SESSION_TTL) -> None:
+    """Tell every worker this session is in use, so none of them deletes its data."""
     c = get_client()
-    await c.set(_k(sid, "heartbeat"), "1", ex=SESSION_TTL)
+    await c.set(_k(sid, "heartbeat"), "1", ex=ttl)
 
 async def session_alive(sid: str) -> bool:
     c = get_client()

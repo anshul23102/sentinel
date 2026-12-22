@@ -1,9 +1,10 @@
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from groq import AsyncGroq
 from db import get_endpoint_stats, get_recent_anomalies
 from anomaly_detector import get_health_snapshot
+from session_manager import is_live_session
 from prompt_guard import wrap_if_suspicious, SYSTEM_PROMPT_ADDENDUM
 
 # AsyncGroq is the SDK's native async client (built on httpx.AsyncClient) —
@@ -25,7 +26,7 @@ def _get_client():
     return client
 
 BASE_SYSTEM_PROMPT = """You are Sentinel, an expert SRE AI embedded inside a live API monitoring dashboard.
-You have real-time access to API health, error rates, latency metrics, and anomaly logs for NexusCommerce.
+You have real-time access to API health, error rates, latency metrics, and anomaly logs.
 
 Personality:
 - Direct, concise, sharp — engineers need fast answers at 3AM
@@ -40,11 +41,22 @@ When diagnosing a fresh issue, look for:
 1. Error cascades (one service failing causing others to fail)
 2. Latency correlation (slow DB → slow API → user timeouts)
 3. Traffic patterns (sudden spikes, drops, rate limiting)
-4. Service dependencies (root vs downstream victim)""" + SYSTEM_PROMPT_ADDENDUM
+4. Service dependencies (root vs downstream victim)
 
-def _build_system_with_context(health: dict, recent_anomalies: list, stats: list) -> str:
+How to read the data:
+- normal_p50_ms and normal_p95_ms are what each endpoint usually does. Judge slowness against those, never against a generic idea of "fast".
+- "learning": true means there is no baseline yet, so say that rather than guessing.
+- A cascade's "origin" is a statistical estimate (the endpoint that changed most relative to its own normal), not a proven cause.
+- Separate what the numbers show from what you infer. If the logs do not show a cause, say what to check to find it.""" + SYSTEM_PROMPT_ADDENDUM
+
+def _source_note(sid: str) -> str:
+    if is_live_session(sid):
+        return "\n\nThis session receives telemetry from a real service. You know nothing about its architecture beyond the data shown."
+    return "\n\nThis session shows NexusCommerce, a simulated online shop used for demonstration."
+
+def _build_system_with_context(sid: str, health: dict, recent_anomalies: list, stats: list) -> str:
     """Inject live system state into the system message so user messages stay clean."""
-    KEYS = {'anomaly_type', 'severity', 'endpoint', 'description', 'detected_at'}
+    KEYS = {'anomaly_type', 'severity', 'endpoint', 'description', 'detected_at', 'resolved_at'}
     trimmed = [{k: v for k, v in a.items() if k in KEYS} for a in recent_anomalies[:5]]
     context_block = (
         "\n\n--- LIVE SYSTEM STATE (refreshed now) ---\n"
@@ -54,16 +66,16 @@ def _build_system_with_context(health: dict, recent_anomalies: list, stats: list
         "Endpoint stats (last 5 min):\n" + json.dumps(stats, indent=2)
         + "\n--- END LIVE STATE ---"
     )
-    return BASE_SYSTEM_PROMPT + context_block
+    return BASE_SYSTEM_PROMPT + _source_note(sid) + context_block
 
-async def _generate(prompt: str, max_tokens: int = 600) -> str:
+async def _generate(prompt: str, max_tokens: int = 600, system: str = BASE_SYSTEM_PROMPT) -> str:
     c = _get_client()
     if not c:
         return "AI unavailable: GROQ_API_KEY not configured."
     response = await c.chat.completions.create(
         model=MODEL,
         messages=[
-            {"role": "system", "content": BASE_SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": prompt}
         ],
         max_tokens=max_tokens,
@@ -73,31 +85,53 @@ async def _generate(prompt: str, max_tokens: int = 600) -> str:
     return response.choices[0].message.content
 
 async def analyze_anomaly(sid: str, anomaly: dict, recent_logs: list[dict]) -> dict:
-    log_summary = _summarize_logs(recent_logs, anomaly["endpoint"])
+    subject = anomaly.get("origin") or anomaly["endpoint"]
+    log_summary = _summarize_logs(recent_logs, subject)
     health = await get_health_snapshot(sid)
 
     prompt = f"""ANOMALY: {anomaly['anomaly_type']} on {anomaly['endpoint']} — Severity: {anomaly['severity']}
 Description: {anomaly['description']}
 Detected at: {anomaly['detected_at']}
 
-Heuristic chain: {json.dumps(anomaly.get('root_cause_chain', []))}
+Statistical evidence: {json.dumps(anomaly.get('root_cause_chain', []))}
 
 System health at detection:
 {json.dumps(health, indent=2)}
 
-Log data for {anomaly['endpoint']} (last 60s):
+Log data for {subject} (most recent requests):
 {json.dumps(log_summary, indent=2)}
 
 Give a sharp SRE diagnosis: what is actually happening, why, and the top 3 immediate actions to resolve it.
 Be specific to this anomaly — reference actual numbers from the logs. Under 250 words."""
 
-    analysis = await _generate(prompt)
+    model = MODEL
+    try:
+        if not _get_client():
+            raise RuntimeError("GROQ_API_KEY not configured")
+        analysis = await _generate(prompt, system=BASE_SYSTEM_PROMPT + _source_note(sid))
+        if not analysis:
+            raise RuntimeError("empty response")
+    except Exception as e:
+        # The incident still deserves an explanation when the model is
+        # unreachable, so fall back to what the detector measured.
+        print(f"[AI] using measured summary instead: {type(e).__name__}: {e}")
+        analysis, model = _measured_summary(anomaly, health, log_summary), "measured summary (no AI)"
     return {
         "anomaly_id": anomaly.get("id"),
         "analysis": analysis,
-        "analyzed_at": datetime.utcnow().isoformat(),
-        "model": MODEL,
+        "analyzed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+        "model": model,
     }
+
+def _measured_summary(anomaly: dict, health: dict, log_summary: dict) -> str:
+    """A plain account of the incident, built only from measured facts."""
+    lines = [anomaly["description"], "", "What the data shows:"]
+    lines += [f"- {step['component']}: {step['signal']}" for step in anomaly.get("root_cause_chain", [])]
+    if log_summary.get("unique_error_messages"):
+        lines += ["", "Errors seen in the logs:"] + [f"- {m}" for m in log_summary["unique_error_messages"]]
+    others = [ep for ep, h in health.items() if h["status"] != "healthy" and ep != anomaly["endpoint"]]
+    lines += ["", f"Also unhealthy right now: {', '.join(others)}." if others else "No other endpoint is unhealthy right now."]
+    return "\n".join(lines)
 
 def _clean_history(conversation_history: list[dict]) -> list[dict]:
     """Keep only well-formed {role, content} items from the last 8 turns.
@@ -123,7 +157,7 @@ async def chat_stream(sid: str, message: str, conversation_history: list[dict]):
     recent_anomalies = await get_recent_anomalies(sid, 10)
     stats           = await get_endpoint_stats(sid, 5)
 
-    system_with_context = _build_system_with_context(health, recent_anomalies, stats)
+    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats)
 
     messages = [{"role": "system", "content": system_with_context}]
     messages.extend(_clean_history(conversation_history))
@@ -162,7 +196,7 @@ async def chat(sid: str, message: str, conversation_history: list[dict]) -> str:
 
     # Live context goes into the system prompt ONCE — keeps conversation history clean
     # so the model can actually follow the thread instead of re-anchoring on the same data
-    system_with_context = _build_system_with_context(health, recent_anomalies, stats)
+    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats)
 
     messages = [{"role": "system", "content": system_with_context}]
 

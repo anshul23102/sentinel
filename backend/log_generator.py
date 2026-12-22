@@ -179,7 +179,7 @@ def _generate_log(sid: str, scenario_state: dict, latency_mult: float = 1.0):
         },
     }
 
-async def run_generator(sid: str, broadcast_fn, rps: int = 30):
+async def run_generator(sid: str, broadcast_fn, rps: int = 30, should_run=None):
     """Generate logs at ~rps/second with realistic traffic burst patterns,
     for one session's isolated simulated world. Runs until cancelled by the
     session manager when this session goes idle.
@@ -188,13 +188,19 @@ async def run_generator(sid: str, broadcast_fn, rps: int = 30):
     this only costs a cheap sleep loop instead of real Postgres/Redis writes
     every second. Used for sessions that exist purely to be a session (a
     test hitting an endpoint just to check a status code has no use for
-    live traffic; the demo UI always passes a real rps)."""
+    live traffic; the demo UI always passes a real rps).
+
+    `should_run` is awaited every second; while it says no, nothing is
+    generated. That is how several workers share one session without each of
+    them inventing its own traffic."""
     tick = 0
     next_tick = time.monotonic()
     while True:
         tick += 1
         next_tick += 1.0
-        if rps <= 0:
+        if should_run is not None and not await should_run():
+            pass
+        elif rps <= 0:
             await broadcast_fn({"type": "logs", "data": []})
         else:
             # Simulate realistic burst: +/-20% jitter per second

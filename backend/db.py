@@ -17,82 +17,94 @@ async def init_db():
     # whole process.
     _pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10, command_timeout=30)
     async with _pool.acquire() as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS logs (
-                id BIGSERIAL PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                method TEXT NOT NULL,
-                status_code INTEGER NOT NULL,
-                latency_ms DOUBLE PRECISION NOT NULL,
-                error_message TEXT,
-                service TEXT NOT NULL,
-                user_id TEXT,
-                metadata JSONB
-            )
+        # Workers start together, and CREATE ... IF NOT EXISTS is not safe
+        # against itself: one at a time. Not one big transaction, which would
+        # hold table locks and could deadlock with a worker already serving.
+        await conn.execute("SELECT pg_advisory_lock(hashtext('sentinel:schema'))")
+        try:
+            await _create_schema(conn)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(hashtext('sentinel:schema'))")
+
+
+async def _create_schema(conn) -> None:
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS logs (
+            id BIGSERIAL PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            method TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            latency_ms DOUBLE PRECISION NOT NULL,
+            error_message TEXT,
+            service TEXT NOT NULL,
+            user_id TEXT,
+            metadata JSONB
+        )
+    """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS anomalies (
+            id BIGSERIAL PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            anomaly_type TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            description TEXT NOT NULL,
+            root_cause_chain JSONB,
+            suggested_fix TEXT,
+            resolved INTEGER DEFAULT 0
+        )
+    """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS incidents (
+            id BIGSERIAL PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            root_cause TEXT,
+            impact TEXT,
+            affected_endpoints TEXT
+        )
+    """)
+    # Downsampled rollup for the seasonal traffic model: raw
+    # logs get pruned every 15 minutes, but the seasonal model needs
+    # history spanning multiple simulated days, so this keeps one small
+    # aggregate row per session per endpoint per bucket.
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS seasonal_buckets (
+            session_id TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            bucket_index BIGINT NOT NULL,
+            avg_latency DOUBLE PRECISION NOT NULL,
+            error_rate DOUBLE PRECISION NOT NULL,
+            req_count DOUBLE PRECISION NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, endpoint, bucket_index)
+        )
+    """)
+    # Migration for pre-existing installs: add session_id to tables that
+    # predate multi-tenancy, backfilling old rows into one 'legacy' bucket.
+    for table in ("logs", "anomalies", "incidents"):
+        await conn.execute(f"""
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = '{table}' AND column_name = 'session_id'
+                ) THEN
+                    ALTER TABLE {table} ADD COLUMN session_id TEXT NOT NULL DEFAULT 'legacy';
+                END IF;
+            END $$;
         """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS anomalies (
-                id BIGSERIAL PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                detected_at TEXT NOT NULL,
-                anomaly_type TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                description TEXT NOT NULL,
-                root_cause_chain JSONB,
-                suggested_fix TEXT,
-                resolved INTEGER DEFAULT 0
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS incidents (
-                id BIGSERIAL PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                ended_at TEXT,
-                title TEXT NOT NULL,
-                status TEXT DEFAULT 'open',
-                root_cause TEXT,
-                impact TEXT,
-                affected_endpoints TEXT
-            )
-        """)
-        # Downsampled rollup for the seasonal (Holt-Winters) baseline — raw
-        # logs get pruned every 15 minutes, but the seasonal model needs
-        # history spanning multiple simulated days, so this keeps one small
-        # aggregate row per session per endpoint per bucket.
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS seasonal_buckets (
-                session_id TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                bucket_index BIGINT NOT NULL,
-                avg_latency DOUBLE PRECISION NOT NULL,
-                error_rate DOUBLE PRECISION NOT NULL,
-                req_count DOUBLE PRECISION NOT NULL,
-                recorded_at TEXT NOT NULL,
-                PRIMARY KEY (session_id, endpoint, bucket_index)
-            )
-        """)
-        # Migration for pre-existing installs: add session_id to tables that
-        # predate multi-tenancy, backfilling old rows into one 'legacy' bucket.
-        for table in ("logs", "anomalies", "incidents"):
-            await conn.execute(f"""
-                DO $$ BEGIN
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = '{table}' AND column_name = 'session_id'
-                    ) THEN
-                        ALTER TABLE {table} ADD COLUMN session_id TEXT NOT NULL DEFAULT 'legacy';
-                    END IF;
-                END $$;
-            """)
-        # Indexes for the hot query paths — session_id first, since every
-        # query now filters on it before anything else.
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_sid_ts ON logs(session_id, timestamp)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_sid_ep_ts ON logs(session_id, endpoint, timestamp)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_anomalies_sid ON anomalies(session_id, detected_at)")
+    await conn.execute("ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS resolved_at TEXT")
+    # Indexes for the hot query paths — session_id first, since every
+    # query now filters on it before anything else.
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_sid_ts ON logs(session_id, timestamp)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_sid_ep_ts ON logs(session_id, endpoint, timestamp)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_anomalies_sid ON anomalies(session_id, detected_at)")
 
 async def ping() -> None:
     """Cheapest possible round trip to Postgres, for the /readyz probe. Raises
@@ -139,6 +151,16 @@ async def insert_anomaly(session_id: str, anomaly: dict) -> int:
             anomaly.get("suggested_fix", "")
         )
         return row["id"]
+
+async def resolve_anomalies(session_id: str, endpoint: str, types: list[str], resolved_at: str) -> list[int]:
+    """Mark this endpoint's open incidents of the given types as over."""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("""
+            UPDATE anomalies SET resolved_at = $4
+            WHERE session_id = $1 AND endpoint = $2 AND anomaly_type = ANY($3) AND resolved_at IS NULL
+            RETURNING id
+        """, session_id, endpoint, types, resolved_at)
+        return [r["id"] for r in rows]
 
 async def get_recent_logs(session_id: str, limit: int = 200, endpoint: str = None):
     limit = max(1, min(limit, MAX_ROW_LIMIT))
@@ -219,26 +241,29 @@ async def get_timeseries(session_id: str, minutes: int = 10):
         """, session_id, _cutoff(minutes))
         return [dict(r) for r in rows]
 
-async def upsert_seasonal_bucket(session_id: str, endpoint: str, bucket_index: int, avg_latency: float, error_rate: float, req_count: float):
+async def upsert_seasonal_buckets(session_id: str, bucket_index: int, rows: list[tuple[str, float, float, float]]):
+    """One closed time bucket for many endpoints: (endpoint, avg_latency, error_rate, requests)."""
+    recorded = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     async with _pool.acquire() as conn:
-        await conn.execute("""
+        await conn.executemany("""
             INSERT INTO seasonal_buckets (session_id, endpoint, bucket_index, avg_latency, error_rate, req_count, recorded_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (session_id, endpoint, bucket_index)
             DO UPDATE SET avg_latency = $4, error_rate = $5, req_count = $6
-        """, session_id, endpoint, bucket_index, avg_latency, error_rate, req_count,
-             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))
+        """, [(session_id, ep, bucket_index, lat, err, n, recorded) for ep, lat, err, n in rows])
 
-async def get_seasonal_history(session_id: str, endpoint: str, limit: int = 200) -> list[float]:
-    """Ordered avg_latency series for the seasonal baseline fit — oldest first."""
+async def get_traffic_history(session_id: str, endpoint: str, limit: int) -> list[tuple[int, float]]:
+    """(bucket_index, requests), oldest first: rebuilds the traffic model after Redis loses it."""
     async with _pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT avg_latency FROM seasonal_buckets
-            WHERE session_id = $1 AND endpoint = $2
-            ORDER BY bucket_index DESC
-            LIMIT $3
+            SELECT bucket_index, req_count FROM seasonal_buckets
+            WHERE session_id = $1 AND endpoint = $2 ORDER BY bucket_index DESC LIMIT $3
         """, session_id, endpoint, limit)
-        return [r["avg_latency"] for r in reversed(rows)]
+        return [(r["bucket_index"], r["req_count"]) for r in reversed(rows)]
+
+async def prune_old_buckets(session_id: str, before_index: int):
+    async with _pool.acquire() as conn:
+        await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1 AND bucket_index < $2", session_id, before_index)
 
 async def delete_session_data(session_id: str):
     """Called when a session is reaped for inactivity — drops its rows so a

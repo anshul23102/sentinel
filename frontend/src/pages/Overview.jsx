@@ -2,6 +2,7 @@ import { useRef, useEffect, useState, useCallback, useMemo } from 'react'
 import LiveChart from '../components/LiveChart'
 import ServiceGraph from '../components/ServiceGraph'
 import HealthHeatmap from '../components/HealthHeatmap'
+import { anomalyType, isOpen } from '../anomalyTypes'
 
 const SCENARIOS = {
   normal:             { label: 'Normal',        color: '#a78bfa', desc: 'Healthy baseline: ~80ms, <1% errors' },
@@ -690,7 +691,8 @@ export default function Overview({ health, healthHistory, timeseries, anomalies,
 }
 
 function IncidentRow({ a }) {
-  const label = { latency_spike: 'Latency', error_surge: 'Error', cascade_failure: 'Cascade' }[a.anomaly_type] || 'Anomaly'
+  const label = anomalyType(a.anomaly_type).short
+  const open = isOpen(a)
   return (
     <div
       style={{
@@ -702,13 +704,13 @@ function IncidentRow({ a }) {
       onMouseEnter={e => e.currentTarget.style.background = 'rgba(139,92,246,0.06)'}
       onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-025)'}
     >
-      <div style={{ width: 6, height: 6, borderRadius: '50%', background: '#a78bfa', flexShrink: 0, boxShadow: '0 0 6px rgba(167,139,250,0.8)' }} />
+      <div style={{ width: 6, height: 6, borderRadius: '50%', background: open ? '#a78bfa' : '#34d399', flexShrink: 0, boxShadow: open ? '0 0 6px rgba(167,139,250,0.8)' : 'none' }} title={open ? 'Ongoing' : 'Resolved'} />
       <span style={{ fontSize: 10, fontWeight: 700, color: '#c4b5fd', background: 'rgba(139,92,246,0.1)', border: '1px solid rgba(139,92,246,0.2)', padding: '2px 9px', borderRadius: 20, flexShrink: 0 }}>
         {label}
       </span>
       <span style={{ fontSize: 12, fontFamily: 'monospace', color: 'var(--text-58)', flexShrink: 0 }}>{a.endpoint}</span>
       <span style={{ fontSize: 12, color: 'var(--text-38)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.description}</span>
-      <span style={{ fontSize: 11, color: 'var(--text-25)', flexShrink: 0 }}>{a.detected_at?.slice(11, 19)}</span>
+      <span style={{ fontSize: 11, color: 'var(--text-25)', flexShrink: 0 }}>{open ? a.detected_at?.slice(11, 19) : 'Resolved'}</span>
     </div>
   )
 }
