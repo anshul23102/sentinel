@@ -8,7 +8,7 @@
 [![CI](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![React](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
+[![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
 [![Groq](https://img.shields.io/badge/Groq-GPT--OSS_120B-F55036?style=flat-square)](https://groq.com)
 [![License](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](LICENSE)
 
@@ -207,7 +207,7 @@ Rules, all enforced server side:
 | **Backend** | Python 3.13, FastAPI, asyncpg, redis-py (asyncio), WebSockets, Server-Sent Events |
 | **AI** | Groq Cloud, GPT-OSS 120B, async client |
 | **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt) |
-| **Frontend** | React 18, Vite, Recharts, Canvas API |
+| **Frontend** | React 19, Vite, Recharts, Canvas API |
 | **Storage** | PostgreSQL for durable logs and anomalies, Redis for hot sliding-window state and scenario control |
 | **Delivery** | Docker Compose, GitHub Actions, CodeQL, Dependabot, config for Vercel (frontend) and Railway (backend) |
 
