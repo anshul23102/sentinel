@@ -18,16 +18,15 @@ from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, upsert_seasonal_bucket, delete_session_data  # noqa: E402
-from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS, SIM_DAY_SECONDS, BUCKETS_PER_DAY  # noqa: E402
+from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data  # noqa: E402
+from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS  # noqa: E402
 from anomaly_detector import process_log_batch, get_health_snapshot, run_anomaly_scan  # noqa: E402
 from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_report  # noqa: E402
 from ratelimit import rate_limit, require_api_key  # noqa: E402
 from task_supervisor import TaskSupervisor, SupervisorConfig  # noqa: E402
 import session_manager  # noqa: E402
+from session_manager import is_live_session  # noqa: E402
 import state  # noqa: E402
-
-BUCKET_SECONDS = SIM_DAY_SECONDS // BUCKETS_PER_DAY
 
 # Synthetic traffic rate per session's log_pipeline. 30 rps is the real
 # demo/production rate. Every unique session id — including a throwaway one
@@ -66,6 +65,11 @@ class ConnectionManager:
                 del self.active[sid]
 
     async def broadcast(self, sid: str, message: dict):
+        """Reach every tab of this session, whichever worker it is connected
+        to: publish once, and each worker delivers to its own sockets."""
+        await state.publish_event(sid, message)
+
+    async def deliver(self, sid: str, message: dict):
         """Send concurrently, not one-by-one — a sequential loop lets dead
         connections stack: if N dead sockets each burn the timeout, a single
         broadcast can take N*timeout, and since log_pipeline calls broadcast
@@ -87,6 +91,25 @@ class ConnectionManager:
                 self.disconnect(sid, ws)
 
 manager = ConnectionManager()
+
+async def relay_events():
+    """Carry events from Redis to this worker's sockets. Sessions are handled
+    concurrently so one stalled browser cannot hold up everyone else, while a
+    per-session lock keeps each session's own events in order."""
+    locks: dict[str, asyncio.Lock] = {}
+    running: set[asyncio.Task] = set()
+
+    async def _in_order(sid: str, message: dict):
+        async with locks.setdefault(sid, asyncio.Lock()):
+            await manager.deliver(sid, message)
+
+    async for sid, message in state.events():
+        if sid not in manager.active:
+            locks.pop(sid, None)
+            continue
+        task = asyncio.create_task(_in_order(sid, message))
+        running.add(task)
+        task.add_done_callback(running.discard)
 
 # ── Session identity ────────────────────────────────────────────────────────
 # A caller can put whatever string it wants in X-Session-Id — the frontend
@@ -123,15 +146,6 @@ async def get_session_id(request: Request, x_session_id: Optional[str] = Header(
     session_manager.touch(sid)
     return sid
 
-# Session ids starting with this prefix are "real data" sessions: nothing in
-# them is ever simulated. They exist to be fed through POST /api/ingest by an
-# actual service, so the synthetic traffic generator must never run for them -
-# otherwise fake requests would be mixed into someone's real telemetry.
-LIVE_SESSION_PREFIX = "live-"
-
-def is_live_session(sid: str) -> bool:
-    return sid.startswith(LIVE_SESSION_PREFIX)
-
 async def _ensure_session(sid: str):
     async def _start() -> list[asyncio.Task]:
         supervisor.register(f"periodic_scan:{sid}", lambda: periodic_scan(sid))
@@ -150,18 +164,25 @@ async def _detect_and_publish(sid: str, logs: list[dict]) -> list[dict]:
     and POST /api/ingest): run the detector over a batch of log dicts, persist
     each new anomaly, push it to the session's dashboards, and kick off AI
     root-cause analysis without blocking. Returns the anomalies it raised."""
-    new_anomalies = await process_log_batch(sid, logs)
+    resolved: list[dict] = []
+    new_anomalies = await process_log_batch(sid, logs, resolved)
+    for ended in resolved:
+        await manager.broadcast(sid, {"type": "resolved", "data": ended})
     for anomaly in new_anomalies:
         # Insert FIRST so anomaly has an ID before AI analysis references it
         anomaly_id     = await insert_anomaly(sid, anomaly)
         anomaly["id"]  = anomaly_id
         await manager.broadcast(sid, {"type": "anomaly", "data": anomaly})
-        # Non-blocking AI analysis - ID is already in anomaly dict
-        task = asyncio.create_task(_async_ai_analysis(sid, anomaly))
-        task.add_done_callback(
-            lambda t: t.exception() and print(f"[AI] Analysis task failed: {t.exception()}")
-        )
+        _start_ai_analysis(sid, anomaly)
     return new_anomalies
+
+_ai_tasks: set[asyncio.Task] = set()   # asyncio only keeps weak references to tasks
+
+def _start_ai_analysis(sid: str, anomaly: dict) -> None:
+    """Explain an anomaly in the background; its id is already set."""
+    task = asyncio.create_task(_async_ai_analysis(sid, anomaly))
+    _ai_tasks.add(task)
+    task.add_done_callback(_ai_tasks.discard)
 
 async def log_pipeline(sid: str):
     """One session's pipeline: generate logs → detect anomalies → broadcast,
@@ -171,25 +192,34 @@ async def log_pipeline(sid: str):
             await _detect_and_publish(sid, message["data"])
         await manager.broadcast(sid, message)
 
-    await run_generator(sid, broadcast_and_detect, rps=LOG_RPS)
+    await run_generator(sid, broadcast_and_detect, rps=LOG_RPS,
+                        should_run=lambda: state.hold_lease(sid, "log_pipeline"))
 
 async def _async_ai_analysis(sid: str, anomaly: dict):
     """Run AI root cause analysis in background and broadcast result."""
     try:
-        recent_logs = await get_recent_logs(sid, 120, anomaly["endpoint"])
+        # A cascade is best explained by the endpoint it probably started at.
+        recent_logs = await get_recent_logs(sid, 120, anomaly.get("origin") or anomaly["endpoint"])
         result      = await analyze_anomaly(sid, anomaly, recent_logs)
         await manager.broadcast(sid, {"type": "ai_analysis", "data": result})
     except Exception as e:
         print(f"[AI] Analysis failed for {anomaly.get('endpoint')}: {e}")
 
 async def periodic_scan(sid: str):
-    """Every 5s, for one session: run anomaly scan, broadcast health, prune
-    old rows, and record the current seasonal bucket."""
+    """Every 5s, for one session: run the cross-endpoint and traffic checks,
+    broadcast health and prune old rows. Only the worker holding the session's
+    lease does the work; the others stand by to take over."""
     tick = 0
     while True:
         await asyncio.sleep(5)
         tick += 1
-        await run_anomaly_scan(sid, lambda m: manager.broadcast(sid, m))
+        if session_manager.in_use(sid):
+            await state.touch_session(sid, ttl=90)
+        if not await state.hold_lease(sid, "periodic_scan"):
+            _last_monitoring_cycle[sid] = time.time()
+            continue
+        for anomaly in await run_anomaly_scan(sid, lambda m: manager.broadcast(sid, m)):
+            _start_ai_analysis(sid, anomaly)
         health = await get_health_snapshot(sid)
         await manager.broadcast(sid, {"type": "health", "data": health})
         _last_monitoring_cycle[sid] = time.time()
@@ -200,16 +230,6 @@ async def periodic_scan(sid: str):
             await prune_old_logs(sid, minutes=15)
             await prune_old_anomalies(sid, minutes=1440)
 
-        # Record the current bucket from the actual per-tick feature window,
-        # not the health snapshot's rolling-window sample_size — that caps at
-        # 60 once the window fills, so it can never reflect real traffic volume.
-        bucket_index = int(time.time() // BUCKET_SECONDS)
-        for endpoint in health:
-            feature_row = await state.get_feature_window(sid, endpoint)
-            if feature_row:
-                avg_latency, error_rate, req_count = feature_row[-1]
-                await upsert_seasonal_bucket(sid, endpoint, bucket_index, avg_latency, error_rate, req_count)
-
 async def _cleanup_session(sid: str):
     print(f"[session] reaping idle session {sid}", flush=True)
     # session_manager's reaper already cancelled the raw tasks directly —
@@ -218,15 +238,21 @@ async def _cleanup_session(sid: str):
     await supervisor.stop_task(f"log_pipeline:{sid}")
     await supervisor.stop_task(f"periodic_scan:{sid}")
     _last_monitoring_cycle.pop(sid, None)
+    if await state.session_alive(sid):
+        return   # still open on another worker: its data is not ours to delete
     await delete_session_data(sid)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    asyncio.create_task(session_manager.reaper_loop(_cleanup_session))
+    reaper = asyncio.create_task(session_manager.reaper_loop(_cleanup_session))
+    supervisor.register("relay_events", relay_events)
+    await supervisor.start_task("relay_events")
     try:
         yield
     finally:
+        reaper.cancel()
+        await supervisor.stop_task("relay_events")
         await supervisor.shutdown()
 
 app = FastAPI(title="Sentinel — API Intelligence Platform", lifespan=lifespan)
@@ -407,7 +433,7 @@ async def export_incidents(format: str = "csv", limit: int = 1000, sid: str = De
 # simulator. This is the other data source: a real service posts its own
 # request telemetry here and it goes through the exact same detector, storage,
 # and dashboard path. Use a session id starting with "live-" (see
-# LIVE_SESSION_PREFIX) so no synthetic traffic is ever mixed into it.
+# session_manager.LIVE_SESSION_PREFIX) so no synthetic traffic is ever mixed into it.
 MAX_INGEST_BODY_BYTES      = 256 * 1024   # hard cap on one request body
 MAX_INGEST_BATCH           = 500          # log records per request
 MAX_INGEST_ENDPOINTS_BATCH = 50           # distinct endpoints per request

@@ -1,10 +1,5 @@
 import { useState } from 'react'
-
-const TYPE = {
-  latency_spike:   { label: 'Latency Spike',   color: '#f59e0b', glow: 'rgba(245,158,11,0.15)' },
-  error_surge:     { label: 'Error Surge',      color: '#ef4444', glow: 'rgba(239,68,68,0.15)' },
-  cascade_failure: { label: 'Cascade Failure',  color: '#ef4444', glow: 'rgba(239,68,68,0.2)'  },
-}
+import { anomalyType } from '../anomalyTypes'
 
 export default function AnomalyFeed({ anomalies, aiAnalyses }) {
   return (
@@ -49,7 +44,7 @@ export default function AnomalyFeed({ anomalies, aiAnalyses }) {
 
 function AnomalyRow({ anomaly, analysis }) {
   const [open, setOpen] = useState(false)
-  const t = TYPE[anomaly.anomaly_type] || TYPE.error_surge
+  const t = anomalyType(anomaly.anomaly_type)
 
   return (
     <div style={{

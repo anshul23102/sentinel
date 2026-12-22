@@ -677,3 +677,28 @@ class TestIntegration:
         
         # Clean up
         await supervisor.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["stop_task", "shutdown"])
+async def test_a_task_that_absorbs_one_cancellation_is_still_stopped(stop):
+    """Regression: a library absorbed the CancelledError, the loop carried on,
+    and stopping the session's pipeline waited for it forever."""
+    absorbed = []
+
+    async def stubborn():
+        while True:
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                if absorbed:
+                    raise
+                absorbed.append(True)
+
+    supervisor = TaskSupervisor(SupervisorConfig())
+    supervisor.register("stubborn", stubborn)
+    await supervisor.start_task("stubborn")
+    task = supervisor._tasks["stubborn"].task
+    await asyncio.sleep(0.03)
+    await asyncio.wait_for(supervisor.stop_task("stubborn") if stop == "stop_task" else supervisor.shutdown(), 5)
+    assert absorbed and task.done()

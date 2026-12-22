@@ -207,6 +207,12 @@ export function useWebSocket() {
             )
             break
 
+          case 'resolved': {
+            const { ids = [], resolved_at } = msg.data ?? {}
+            setAnomalies(prev => prev.map(a => ids.includes(a.id) ? { ...a, resolved_at } : a))
+            break
+          }
+
           case 'init_anomalies':
             setAnomalies(msg.data)
             break

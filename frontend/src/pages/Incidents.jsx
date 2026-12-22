@@ -1,6 +1,7 @@
 import { useState, useCallback } from 'react'
 import Markdown from '../components/Markdown'
 import { SESSION_ID } from '../hooks/useWebSocket'
+import { ANOMALY_TYPES, anomalyType, isOpen } from '../anomalyTypes'
 
 const SEVERITY_STYLE = {
   critical: { color: '#f87171', bg: 'rgba(248,113,113,0.1)',  border: 'rgba(248,113,113,0.3)',  dot: '#f87171' },
@@ -9,13 +10,8 @@ const SEVERITY_STYLE = {
   low:      { color: '#a78bfa', bg: 'rgba(167,139,250,0.08)', border: 'rgba(167,139,250,0.2)', dot: '#a78bfa' },
 }
 
-const TYPE_LABEL = {
-  latency_spike:   { label: 'Latency Spike', color: '#22d3ee', bg: 'rgba(34,211,238,0.1)',    border: 'rgba(34,211,238,0.22)' },
-  error_surge:     { label: 'Error Surge',   color: '#f87171', bg: 'rgba(248,113,113,0.1)',  border: 'rgba(248,113,113,0.22)' },
-  cascade_failure: { label: 'Cascade',       color: '#c084fc', bg: 'rgba(192,132,252,0.1)',  border: 'rgba(192,132,252,0.22)' },
-}
-
-const FILTERS = ['all', 'critical', 'cascade_failure', 'latency_spike', 'error_surge']
+const FILTERS = ['all', 'open', 'critical', ...Object.keys(ANOMALY_TYPES)]
+const FILTER_LABEL = { all: 'All', open: 'Ongoing', critical: 'Critical' }
 
 export default function Incidents({ anomalies, aiAnalyses }) {
   const [filter, setFilter] = useState('all')
@@ -43,17 +39,10 @@ export default function Incidents({ anomalies, aiAnalyses }) {
     }
   }
 
-  const filtered = filter === 'all' ? anomalies
-    : filter === 'critical' ? anomalies.filter(a => a.severity === 'critical')
-    : anomalies.filter(a => a.anomaly_type === filter)
-
-  const counts = {
-    all:             anomalies.length,
-    critical:        anomalies.filter(a => a.severity === 'critical').length,
-    cascade_failure: anomalies.filter(a => a.anomaly_type === 'cascade_failure').length,
-    latency_spike:   anomalies.filter(a => a.anomaly_type === 'latency_spike').length,
-    error_surge:     anomalies.filter(a => a.anomaly_type === 'error_surge').length,
-  }
+  const matches = (a, f) => f === 'all' || (f === 'open' ? isOpen(a) : f === 'critical' ? a.severity === 'critical' : a.anomaly_type === f)
+  const filtered = anomalies.filter(a => matches(a, filter))
+  const counts = Object.fromEntries(FILTERS.map(f => [f, anomalies.filter(a => matches(a, f)).length]))
+  const filterLabel = (f) => FILTER_LABEL[f] || anomalyType(f).label
 
   return (
     <div style={{ padding: '64px 60px', maxWidth: 960 }}>
@@ -90,7 +79,7 @@ export default function Incidents({ anomalies, aiAnalyses }) {
               cursor: 'pointer', transition: 'all 0.15s',
               display: 'flex', alignItems: 'center', gap: 6,
             }}>
-              <span>{f === 'all' ? 'All' : f === 'critical' ? 'Critical' : TYPE_LABEL[f]?.label || f}</span>
+              <span>{filterLabel(f)}</span>
               {count > 0 && (
                 <span style={{
                   fontSize: 9, fontWeight: 700, minWidth: 16, height: 16, borderRadius: 8,
@@ -165,7 +154,7 @@ export default function Incidents({ anomalies, aiAnalyses }) {
         }}>
           <div style={{ fontSize: 28, marginBottom: 16, opacity: 0.5 }}>✦</div>
           <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-42)', marginBottom: 10 }}>
-            {filter === 'all' ? 'No incidents detected' : `No ${filter} incidents`}
+            {filter === 'all' ? 'No incidents detected' : `No ${filterLabel(filter).toLowerCase()} incidents`}
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-30)', lineHeight: 1.8, maxWidth: 340, margin: '0 auto' }}>
             Inject a failure from the Overview page to see AI diagnosis in action.
@@ -212,7 +201,8 @@ function CopyButton({ text }) {
 
 function IncidentCard({ anomaly, analysis, open: defaultOpen, index }) {
   const [open, setOpen] = useState(defaultOpen)
-  const typeInfo = TYPE_LABEL[anomaly.anomaly_type] || { label: 'Anomaly', color: '#a78bfa', bg: 'rgba(167,139,250,0.1)', border: 'rgba(167,139,250,0.2)' }
+  const typeInfo = anomalyType(anomaly.anomaly_type)
+  const ongoing = isOpen(anomaly)
   const sevStyle = SEVERITY_STYLE[anomaly.severity] || SEVERITY_STYLE.low
 
   return (
@@ -233,8 +223,8 @@ function IncidentCard({ anomaly, analysis, open: defaultOpen, index }) {
         {/* Severity dot */}
         <div style={{
           width: 7, height: 7, borderRadius: '50%', background: sevStyle.dot, flexShrink: 0,
-          boxShadow: anomaly.severity === 'critical' ? `0 0 10px ${sevStyle.dot}` : 'none',
-          animation: anomaly.severity === 'critical' ? 'pulse 1.4s infinite' : 'none',
+          boxShadow: ongoing && anomaly.severity === 'critical' ? `0 0 10px ${sevStyle.dot}` : 'none',
+          animation: ongoing && anomaly.severity === 'critical' ? 'pulse 1.4s infinite' : 'none',
         }} />
 
         {/* Type badge */}
@@ -251,6 +241,17 @@ function IncidentCard({ anomaly, analysis, open: defaultOpen, index }) {
           padding: '2px 9px', borderRadius: 20, flexShrink: 0,
         }}>{anomaly.severity}</span>
 
+        {/* State */}
+        <span
+          title={ongoing ? 'Still happening' : `Ended at ${anomaly.resolved_at.slice(11, 19)}`}
+          style={{
+            fontSize: 10, fontWeight: 600, padding: '2px 9px', borderRadius: 20, flexShrink: 0,
+            color: ongoing ? 'var(--text-50)' : '#34d399',
+            background: ongoing ? 'var(--bg-04)' : 'rgba(52,211,153,0.1)',
+            border: `1px solid ${ongoing ? 'var(--text-10)' : 'rgba(52,211,153,0.25)'}`,
+          }}
+        >{ongoing ? 'Ongoing' : 'Resolved'}</span>
+
         {/* Endpoint */}
         <span style={{
           fontSize: 12, fontFamily: "'JetBrains Mono', monospace",
@@ -260,7 +261,7 @@ function IncidentCard({ anomaly, analysis, open: defaultOpen, index }) {
           onClick={e => { e.stopPropagation(); navigator.clipboard?.writeText(anomaly.endpoint) }}
           title="Click to copy"
         >
-          {anomaly.endpoint === 'multiple' ? 'multiple endpoints' : anomaly.endpoint}
+          {anomaly.endpoint !== 'multiple' ? anomaly.endpoint : anomaly.origin ? `starts at ${anomaly.origin}` : 'multiple endpoints'}
         </span>
 
         {/* Description */}

@@ -2,7 +2,7 @@
 Tests for backend/config.py
 
 Validates:
-- Default values match existing hardcoded behavior
+- Default values
 - Environment variables override defaults
 - Invalid values raise clear errors
 - Invalid ranges are rejected
@@ -30,9 +30,9 @@ def _reload_config():
 
 class TestDefaults:
 
-    def test_default_zscore_threshold(self):
+    def test_default_evidence_threshold(self):
         config = _reload_config()
-        assert config.ANOMALY_ZSCORE_THRESHOLD == 3.5
+        assert config.ANOMALY_EVIDENCE_THRESHOLD == 18.0
 
     def test_default_error_rate_threshold(self):
         config = _reload_config()
@@ -40,11 +40,7 @@ class TestDefaults:
 
     def test_default_latency_threshold_ms(self):
         config = _reload_config()
-        assert config.ANOMALY_LATENCY_THRESHOLD_MS == 250.0
-
-    def test_default_zscore_clear_threshold(self):
-        config = _reload_config()
-        assert config.ANOMALY_ZSCORE_CLEAR_THRESHOLD == 1.5
+        assert config.ANOMALY_LATENCY_THRESHOLD_MS == 0.0
 
     def test_default_error_rate_clear_threshold(self):
         config = _reload_config()
@@ -53,10 +49,10 @@ class TestDefaults:
 
     class TestCustomValues:
 
-        def test_custom_zscore_threshold(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', '3.0')
+        def test_custom_evidence_threshold(self, monkeypatch):
+            monkeypatch.setenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', '3.0')
             config = _reload_config()
-            assert config.ANOMALY_ZSCORE_THRESHOLD == 3.0
+            assert config.ANOMALY_EVIDENCE_THRESHOLD == 3.0
 
         def test_custom_error_rate_threshold(self, monkeypatch):
             monkeypatch.setenv('SENTINEL_ANOMALY_ERROR_RATE_THRESHOLD', '0.20')
@@ -68,11 +64,6 @@ class TestDefaults:
             config = _reload_config()
             assert config.ANOMALY_LATENCY_THRESHOLD_MS == 500.0
 
-        def test_custom_zscore_clear_threshold(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_CLEAR_THRESHOLD', '1.0')
-            config = _reload_config()
-            assert config.ANOMALY_ZSCORE_CLEAR_THRESHOLD == 1.0
-
         def test_custom_error_rate_clear_threshold(self, monkeypatch):
             monkeypatch.setenv('SENTINEL_ANOMALY_ERROR_RATE_CLEAR_THRESHOLD', '0.02')
             config = _reload_config()
@@ -81,9 +72,9 @@ class TestDefaults:
 
     class TestInvalidValues:
 
-        def test_non_numeric_zscore_raises(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', 'abc')
-            with pytest.raises(ValueError, match='Invalid value for SENTINEL_ANOMALY_ZSCORE_THRESHOLD'):
+        def test_non_numeric_evidence_raises(self, monkeypatch):
+            monkeypatch.setenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', 'abc')
+            with pytest.raises(ValueError, match='Invalid value for SENTINEL_ANOMALY_EVIDENCE_THRESHOLD'):
                 _reload_config()
 
         def test_non_numeric_error_rate_raises(self, monkeypatch):
@@ -99,13 +90,13 @@ class TestDefaults:
 
     class TestInvalidRanges:
 
-        def test_negative_zscore_rejected(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', '-1.0')
+        def test_negative_evidence_rejected(self, monkeypatch):
+            monkeypatch.setenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', '-1.0')
             with pytest.raises(ValueError, match='must be positive'):
                 _reload_config()
 
-        def test_zero_zscore_rejected(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', '0')
+        def test_zero_evidence_rejected(self, monkeypatch):
+            monkeypatch.setenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', '0')
             with pytest.raises(ValueError, match='must be positive'):
                 _reload_config()
 
@@ -117,11 +108,6 @@ class TestDefaults:
         def test_negative_error_rate_rejected(self, monkeypatch):
             monkeypatch.setenv('SENTINEL_ANOMALY_ERROR_RATE_THRESHOLD', '-0.1')
             with pytest.raises(ValueError, match='must be between 0 and 1'):
-                _reload_config()
-
-        def test_clear_threshold_not_less_than_detect_zscore_rejected(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_CLEAR_THRESHOLD', '4.0')
-            with pytest.raises(ValueError, match='must be less than'):
                 _reload_config()
 
         def test_clear_threshold_not_less_than_detect_error_rate_rejected(self, monkeypatch):
@@ -138,9 +124,9 @@ class TestDefaults:
     class TestEnvironmentIsolation:
 
         def test_env_not_leaked_between_tests(self, monkeypatch):
-            monkeypatch.setenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', '-1')
+            monkeypatch.setenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', '-1')
             with pytest.raises(ValueError, match='must be positive'):
                 _reload_config()
-            monkeypatch.delenv('SENTINEL_ANOMALY_ZSCORE_THRESHOLD', raising=False)
+            monkeypatch.delenv('SENTINEL_ANOMALY_EVIDENCE_THRESHOLD', raising=False)
             config = _reload_config()
-            assert config.ANOMALY_ZSCORE_THRESHOLD == 3.5
+            assert config.ANOMALY_EVIDENCE_THRESHOLD == 18.0

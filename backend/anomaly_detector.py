@@ -1,431 +1,397 @@
+"""Turns request logs into incidents.
+
+    process_log_batch   every tick: per-endpoint latency and error detection
+    run_anomaly_scan    every few seconds: traffic volume, cross-endpoint
+                        cascades and which endpoint they probably started at
+    get_health_snapshot current status of every endpoint, against its own normal
+
+The statistics live in request_detector.py and metric_detector.py, which do no
+I/O and are measured on public incident data by scripts/benchmark_real_data.py.
+This module loads and saves their state, applies the operator's fixed limits,
+and explains each alert with the numbers that caused it.
+"""
+import logging
 import math
-import numpy as np
 from collections import defaultdict
 from datetime import datetime, timezone
+
+import numpy as np
+from redis.exceptions import LockError
 from sklearn.ensemble import IsolationForest
-from db import insert_anomaly, get_seasonal_history
-from log_generator import BUCKETS_PER_DAY
-from seasonal import holt_linear_forecast, fit_seasonal_baseline, cusum_changepoint
+
 import state
 from config import (
-    ANOMALY_ZSCORE_THRESHOLD as MAD_Z_THRESHOLD,
-    ANOMALY_ZSCORE_CLEAR_THRESHOLD as MAD_Z_CLEAR_THRESHOLD,
-    ANOMALY_ERROR_RATE_THRESHOLD as ERROR_RATE_THRESHOLD,
-    ANOMALY_ERROR_RATE_CLEAR_THRESHOLD as ERROR_RATE_CLEAR_THRESHOLD,
+    ANOMALY_ERROR_RATE_CLEAR_THRESHOLD,
+    ANOMALY_ERROR_RATE_THRESHOLD,
+    ANOMALY_EVIDENCE_THRESHOLD,
     ANOMALY_LATENCY_THRESHOLD_MS,
     SLO_TARGET,
 )
-from slo import error_budget_remaining, burn_rate
+from db import (
+    get_traffic_history,
+    insert_anomaly,
+    prune_old_buckets,
+    resolve_anomalies,
+    upsert_seasonal_buckets,
+)
+from log_generator import BUCKETS_PER_DAY, SIM_DAY_SECONDS
+from metric_detector import MetricDetector
+from request_detector import RequestDetector
+from seasonal import holt_linear_forecast
+from session_manager import is_live_session
+from slo import burn_rate, error_budget_remaining
 
-# MAD_Z_THRESHOLD default (3.5) is the standard cutoff for the modified
-# z-score (Iglewicz & Hoaglin, "How to Detect and Handle Outliers", 1993) —
-# chosen specifically over the classic mean/std z-score because a robust
-# median/MAD baseline doesn't get dragged off-center by the very anomalies
-# it's trying to detect, whereas mean/std does. All five thresholds below
-# are env-configurable via config.py (SENTINEL_ANOMALY_* env vars).
-ISOLATION_MIN_SAMPLES  = 15     # need enough history before the multivariate model means anything
-PREDICTION_WINDOW      = 5      # seconds ahead to project
-ERROR_BASELINE_FLOOR   = 0.005  # never assume a perfectly-zero baseline error rate
-MIN_BATCH_FOR_ERROR_Z  = 5      # one tick with fewer requests than this can't support a proportion z-test
+log = logging.getLogger("sentinel.detector")
 
-def _proportion_z(observed_rate: float, baseline_rate: float, n: int) -> float:
-    """One-proportion z-test: how many standard errors the error rate seen in
-    THIS tick's batch sits above the endpoint's own baseline error rate.
+ISOLATION_MIN_SAMPLES = 15
+PREDICTION_WINDOW = 5            # seconds ahead to project
+BUCKET_HISTORY_DAYS = 14
+# Statuses that mean the service failed, as opposed to the caller asking for
+# something it may not have. A login route answering 401 all day is healthy.
+SERVICE_FAILURES = {408, 429}
+ALERT_TYPE = {"latency_shift": "latency_spike", "latency_tail": "latency_spike",
+              "errors": "error_surge", "error_burst": "error_surge", "failure_limit": "error_surge"}
 
-    Error rate is a proportion, so the right yardstick is the binomial
-    standard error sqrt(p0 * (1 - p0) / n), not a median/MAD of the raw
-    status codes (an earlier version z-scored the status-code numbers
-    themselves, which is meaningless: 200 vs 500 is a category change, not a
-    quantity, and it printed absurd figures like '102 robust-sigma'). The
-    baseline is read BEFORE the batch is added, so this never scores a value
-    against a baseline that already contains it. Below MIN_BATCH_FOR_ERROR_Z
-    requests the normal approximation is unreliable, so this returns 0.0 and
-    the caller reports the plain rates without claiming a sigma value."""
-    if n < MIN_BATCH_FOR_ERROR_Z:
-        return 0.0
-    p0 = min(max(baseline_rate, ERROR_BASELINE_FLOOR), 0.5)
-    se = math.sqrt(p0 * (1.0 - p0) / n)
-    return (observed_rate - p0) / se
+DETECTOR_SETTINGS = {
+    "threshold": ANOMALY_EVIDENCE_THRESHOLD,
+    "failure_limit": ANOMALY_ERROR_RATE_THRESHOLD,
+    "failure_clear": ANOMALY_ERROR_RATE_CLEAR_THRESHOLD,
+    "latency_floor_ms": ANOMALY_LATENCY_THRESHOLD_MS,
+}
 
-def _rate_percentile(current: float, history: list[float]) -> float:
-    """Fraction of this endpoint's own recent per-tick error rates that the
-    current rate exceeds. Same 'not enough history yet' honesty rule as the
-    latency confidence: returns 0.0 below 10 prior points."""
-    if len(history) < 10:
-        return 0.0
-    return round(float((np.array(history, dtype=float) < current).mean()), 2)
 
-def _robust_stats(window: list[float]) -> tuple[float, float]:
-    """(median, mad) for a window, with the same zero-MAD epsilon fallback
-    used everywhere a robust z-score is computed."""
-    arr = np.array(window, dtype=float)
-    median = np.median(arr)
-    mad = np.median(np.abs(arr - median))
-    if mad == 0:
-        # A perfectly uniform baseline (a quiet, very stable endpoint) makes
-        # the standard MAD-normalized z-score mathematically undefined.
-        # Going fully blind here would mean such an endpoint could never be
-        # flagged again until its own noise floor returns — so fall back to
-        # a small epsilon scaled to the data itself rather than zero out.
-        mad = max(abs(median) * 0.01, 1e-6)
-    return median, mad
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
-def _robust_z_series(window: list[float]) -> np.ndarray:
-    """Modified z-score for every point in a window, relative to that same
-    window's own median/MAD. Used only to build a historical distribution to
-    percentile-rank against — never to score a brand-new value that hasn't
-    been added to the window yet (see _robust_z_single for that)."""
-    if len(window) < 10:
-        return np.zeros(len(window))
-    median, mad = _robust_stats(window)
-    return 0.6745 * (np.array(window, dtype=float) - median) / mad
 
-def _robust_z_single(value: float, baseline_window: list[float]) -> float:
-    """Z-score of a NEW value against an EXISTING baseline that does not yet
-    contain it. Scoring a value against a baseline that already includes it
-    dilutes its own deviation — confirmed as a real, present bug during
-    development (independently found while merging upstream PR #19, which
-    fixed the identical issue in the previous mean/std-based detector: the
-    window was being updated before the z-score was computed against it,
-    so a genuine spike's own magnitude was baked into the very baseline it
-    was being measured against, understating detection sensitivity)."""
-    if len(baseline_window) < 10:
-        return 0.0
-    median, mad = _robust_stats(baseline_window)
-    return 0.6745 * (value - median) / mad
+def _is_service_failure(status: int) -> bool:
+    return status >= 500 or status in SERVICE_FAILURES
 
-def _percentile_confidence(current_z: float, historical_z_series: np.ndarray) -> float:
-    """How extreme is the current value compared to this endpoint's own
-    recent history? A real, explainable number — not a formula tuned to
-    just converge toward a fixed constant as more samples arrive."""
-    if len(historical_z_series) < 10:
-        return 0.0
-    current = abs(current_z)
-    return round(float((np.abs(historical_z_series) < current).mean()), 2)
 
 def _error_rate(window: list[float]) -> float:
-    """Count ANY failed request (4xx + 5xx) — aligns with frontend liveStats."""
-    if not window:
-        return 0.0
-    return sum(1 for x in window if x >= 400) / len(window)
+    """Share of failed requests (any 4xx or 5xx), as the dashboard shows it."""
+    return sum(1 for x in window if x >= 400) / len(window) if window else 0.0
+
+
+def _confidence(evidence: float) -> float:
+    """Probability that an incident is under way, from the detector's
+    log-likelihood ratio and a deliberately sceptical prior of about one
+    incident per 3 million ticks (e^-15)."""
+    return round(min(0.99, 1 / (1 + math.exp(min(50.0, 15.0 - evidence)))), 2)
+
 
 def _multivariate_anomaly(feature_window: list[list[float]]) -> tuple[float, float]:
-    """Fit an Isolation Forest on this endpoint's own recent
-    [avg_latency, error_rate, req_count] history and score how anomalous the
-    latest point is relative to its own peers. This is what catches a
-    correlated anomaly — latency and error rate both mildly elevated at the
-    same time — that no single-metric z-score can see, because each metric
-    alone might still look unremarkable.
-    Returns (raw_score, percentile_confidence)."""
+    """Isolation Forest on this endpoint's recent [latency, error rate, traffic]
+    ticks: how unusual is the latest combination? Supporting evidence only. It
+    refits a model, so it runs when an alert opens, never on every tick.
+    Returns (raw_score, percentile among recent ticks)."""
     if len(feature_window) < ISOLATION_MIN_SAMPLES:
         return 0.0, 0.0
     X = np.array(feature_window)
-    clf = IsolationForest(n_estimators=64, contamination=0.15, random_state=42)
-    clf.fit(X)
-    scores = -clf.decision_function(X)  # flip sign: higher = more anomalous
-    latest = float(scores[-1])
-    percentile = round(float((scores[:-1] < latest).mean()), 2) if len(scores) > 1 else 0.0
-    return latest, percentile
+    forest = IsolationForest(n_estimators=64, contamination=0.15, random_state=42).fit(X)
+    scores = -forest.decision_function(X)
+    return float(scores[-1]), round(float((scores[:-1] < scores[-1]).mean()), 2)
 
-async def process_log_batch(sid: str, logs: list[dict]) -> list[dict]:
-    """Update this session's Redis-backed windows with new logs, return any
-    new anomalies detected. Every piece of state here is scoped to `sid` —
-    two sessions never see or influence each other's detector state."""
-    endpoint_batches: dict[str, list] = defaultdict(list)
-    for log in logs:
-        endpoint_batches[log["endpoint"]].append(log)
 
-    new_anomalies = []
+# per tick -------------------------------------------------------------------
+async def process_log_batch(sid: str, logs: list[dict], resolved: list[dict] | None = None) -> list[dict]:
+    """Feed one batch of logs to this session's detectors and return the
+    incidents it opened. Incidents that ended are appended to `resolved`.
 
-    for endpoint, batch in endpoint_batches.items():
-        lat_key = state.latency_key(sid, endpoint)
-        err_key = state.error_key(sid, endpoint)
+    Cost per call is a fixed handful of round trips, however many endpoints or
+    requests the batch holds."""
+    if not logs:
+        return []
+    batches: dict[str, list[dict]] = defaultdict(list)
+    for entry in logs:
+        batches[entry["endpoint"]].append(entry)
 
-        # Read the baseline BEFORE this batch is added — scoring a value
-        # against a window that already contains it dilutes its own
-        # deviation (see _robust_z_single's docstring).
-        latency_window_before = await state.get_window(lat_key)
-        error_window_before   = await state.get_window(err_key)
+    now = state.now()
+    rows = {ep: [(float(e["latency_ms"]), int(e["status_code"])) for e in batch] for ep, batch in batches.items()}
+    features = {ep: [float(np.mean([r[0] for r in rs])), _error_rate([r[1] for r in rs]), float(len(rs))]
+                for ep, rs in rows.items()}
+    await state.push_batch(sid, now, rows, features, int(now // bucket_plan(sid)[0]))
 
-        avg_latency = float(np.mean([entry["latency_ms"] for entry in batch]))
-        lat_z = _robust_z_single(avg_latency, latency_window_before)
-        lat_confidence = _percentile_confidence(lat_z, _robust_z_series(latency_window_before))
-
-        # Error evidence: this tick's batch error rate vs the endpoint's own
-        # pre-batch baseline, as a one-proportion z-test (see _proportion_z).
-        batch_err_rate    = _error_rate([float(entry["status_code"]) for entry in batch])
-        baseline_err_rate = _error_rate(error_window_before)
-        err_z = _proportion_z(batch_err_rate, baseline_err_rate, len(batch))
-
-        # NOW push this batch — it becomes part of the baseline for the next tick.
-        for log in batch:
-            await state.push_window(sid, lat_key, log["latency_ms"], endpoint)
-            await state.push_window(sid, err_key, log["status_code"], endpoint)
-
-        latency_window = await state.get_window(lat_key)
-        error_window   = await state.get_window(err_key)
-
-        # error_rate legitimately includes the current batch — "recent error
-        # rate" is a direct aggregate, not a self-referential baseline
-        # comparison, so there's no pollution concern here the way there is
-        # for the z-scores above.
-        err_rate = _error_rate(error_window)
-
-        # Push this tick's aggregate into the multivariate feature window.
-        # Isolation Forest scores a point against a forest FIT ON that same
-        # window — fit-and-score-on-the-same-data is the standard, correct
-        # way to use it for outlier detection, not a pollution bug the way
-        # a static-baseline z-score comparison would be.
-        await state.push_feature_row(sid, endpoint, [avg_latency, err_rate, float(len(batch))])
-        feature_window = await state.get_feature_window(sid, endpoint)
-        mv_score, mv_confidence = _multivariate_anomaly(feature_window)
-
-        # How unusual is the current windowed error rate compared with this
-        # endpoint's own recent per-tick history? (feature_window[:-1] excludes
-        # the row just pushed, again so the value isn't ranked against itself.)
-        err_confidence = _rate_percentile(err_rate, [row[1] for row in feature_window[:-1]])
-
-        def _chain() -> list[dict]:
-            return _build_evidence_chain(
-                endpoint, avg_latency, err_rate, lat_z, err_z, lat_confidence, err_confidence,
-                mv_score, mv_confidence, seasonal_fit, seasonal_z, cusum_fired, cusum_mag,
-                baseline_err_rate=baseline_err_rate, err_batch_n=len(batch),
-            )
-
-        # CUSUM on the per-tick AGGREGATED latency series (not raw per-request
-        # values — confirmed via testing that raw per-request CUSUM is
-        # over-sensitive to a single naturally-slow request). Catches a
-        # persistent regime shift, which is structurally different from a
-        # point anomaly: a slow gradual climb that never crosses the z-score
-        # threshold in any single tick can still trip CUSUM once it's
-        # accumulated enough sustained deviation.
-        agg_latency_series = [row[0] for row in feature_window]
-        cusum_fired, cusum_mag = cusum_changepoint(agg_latency_series)
-
-        # Seasonal (Holt-Winters) baseline — degrades honestly to None until
-        # at least 2 full simulated days of this session's own bucket history exist.
-        seasonal_history = await get_seasonal_history(sid, endpoint, limit=BUCKETS_PER_DAY * 14)
-        seasonal_fit = fit_seasonal_baseline(seasonal_history, period=BUCKETS_PER_DAY)
-        seasonal_z = 0.0
-        if seasonal_fit and seasonal_fit["std"] > 0:
-            seasonal_z = (avg_latency - seasonal_fit["expected"]) / seasonal_fit["std"]
-
-        anomalies_for_ep = []
-
-        # Latency spike detection — robust z-score, not mean/std
-        if lat_z > MAD_Z_THRESHOLD and avg_latency > ANOMALY_LATENCY_THRESHOLD_MS:
-            key = f"latency_{endpoint}"
-            if await state.get_active_anomaly(sid, key) is None:
-                predicted_latency = holt_linear_forecast(latency_window, PREDICTION_WINDOW)
-                severity = "critical" if lat_confidence > 0.9 or avg_latency > 800 else "warning"
-                anomaly = {
-                    "detected_at":     datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-                    "anomaly_type":    "latency_spike",
-                    "severity":        severity,
-                    "endpoint":        endpoint,
-                    "description":     f"Latency spike: avg {avg_latency:.0f}ms (robust z={lat_z:.1f}σ, more extreme than {lat_confidence*100:.0f}% of recent history). Holt forecast: {predicted_latency:.0f}ms in {PREDICTION_WINDOW}s.",
-                    "root_cause_chain": _chain(),
-                    "z_score":         round(lat_z, 2),
-                    "avg_latency":     round(avg_latency, 1),
-                    "predicted_latency": round(predicted_latency, 1),
-                    "multivariate_score": round(mv_score, 3),
-                }
-                await state.set_active_anomaly(sid, key, anomaly)
-                anomalies_for_ep.append(anomaly)
-            elif lat_z < MAD_Z_CLEAR_THRESHOLD:
-                await state.clear_active_anomaly(sid, key)
-
-        # Error rate surge detection — absolute floor kept (this is what stops
-        # a naturally-quiet endpoint from false-alarming on a single failed request)
-        if err_rate > ERROR_RATE_THRESHOLD:
-            key = f"errors_{endpoint}"
-            if await state.get_active_anomaly(sid, key) is None:
-                predicted_err_rate = holt_linear_forecast(
-                    [1.0 if s >= 400 else 0.0 for s in error_window],
-                    PREDICTION_WINDOW
+    opened, ended = [], []
+    try:
+        async with state.session_lock(sid):
+            saved = await state.load_models(sid, "requests", list(rows))
+            models = {}
+            for endpoint, entries in rows.items():
+                detector = RequestDetector(saved[endpoint], **DETECTOR_SETTINGS)
+                events = detector.update(
+                    now, [r[0] for r in entries],
+                    errors=sum(1 for r in entries if r[1] >= 400),
+                    failures=sum(1 for r in entries if _is_service_failure(r[1])),
                 )
-                severity = "critical" if err_rate > 0.35 else "warning"
-                anomaly = {
-                    "detected_at":     datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-                    "anomaly_type":    "error_surge",
-                    "severity":        severity,
-                    "endpoint":        endpoint,
-                    "description":     f"Error surge: {err_rate*100:.1f}% failure rate (threshold {ERROR_RATE_THRESHOLD*100:.0f}%). Trend: {'rising' if predicted_err_rate > err_rate else 'stable'}.",
-                    "root_cause_chain": _chain(),
-                    "error_rate":       round(err_rate, 3),
-                    "predicted_error_rate": round(max(0.0, predicted_err_rate), 3),
-                    "multivariate_score": round(mv_score, 3),
-                }
-                await state.set_active_anomaly(sid, key, anomaly)
-                anomalies_for_ep.append(anomaly)
-            elif err_rate < ERROR_RATE_CLEAR_THRESHOLD:
-                await state.clear_active_anomaly(sid, key)
+                for event in events:
+                    if event["kind"] == "resolved":
+                        ended.append((endpoint, event))
+                    elif event["new_type"]:
+                        opened.append((endpoint, event))
+                models[endpoint] = detector.to_state()
+            await state.save_models(sid, "requests", models)
+    except LockError:
+        # Another worker is holding this session for longer than we can wait.
+        # The logs are stored; only this tick's detection is skipped.
+        log.warning("detector for session %s is busy, skipped one tick", sid)
+        return []
 
-        # Changepoint detection — only raised when latency/error-surge didn't
-        # already fire this tick, so a genuine step-change doesn't produce
-        # two separate alerts for the same underlying event.
-        cp_key = f"changepoint_{endpoint}"
-        if cusum_fired and not anomalies_for_ep:
-            if await state.get_active_anomaly(sid, cp_key) is None:
-                anomaly = {
-                    "detected_at":     datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-                    "anomaly_type":    "changepoint",
-                    "severity":        "critical" if cusum_mag > 15 else "warning",
-                    "endpoint":        endpoint,
-                    "description":     f"Sustained regime shift detected via CUSUM (magnitude {cusum_mag:.1f}σ, threshold 10σ) — behavior has persistently changed, not a single noisy tick.",
-                    "root_cause_chain": _chain(),
-                    "cusum_magnitude": cusum_mag,
-                }
-                await state.set_active_anomaly(sid, cp_key, anomaly)
-                anomalies_for_ep.append(anomaly)
-        elif not cusum_fired:
-            await state.clear_active_anomaly(sid, cp_key)
+    for endpoint, event in ended:
+        ids = await resolve_anomalies(sid, endpoint, ["latency_spike", "error_surge"], _timestamp())
+        if resolved is not None:
+            resolved.append({"endpoint": endpoint, "ids": ids, "resolved_at": _timestamp(),
+                             "lasted_seconds": round(event["at"] - event["since"]),
+                             "new_normal": event.get("new_normal", False)})
+    return [await _describe_incident(sid, endpoint, event) for endpoint, event in opened]
 
-        new_anomalies.extend(anomalies_for_ep)
 
-    return new_anomalies
-
-def _build_evidence_chain(endpoint: str, avg_latency: float, err_rate: float,
-                           lat_z: float, err_z: float, lat_confidence: float,
-                           err_confidence: float, mv_score: float, mv_confidence: float,
-                           seasonal_fit: dict | None = None, seasonal_z: float = 0.0,
-                           cusum_fired: bool = False, cusum_mag: float = 0.0,
-                           baseline_err_rate: float = 0.0, err_batch_n: int = 0) -> list[dict]:
-    """Every entry here is a real computed deviation on this endpoint's own
-    recent history — not a hardcoded infrastructure narrative. Ranks latency
-    and error-rate deviations by how extreme they actually are, then reports
-    the multivariate (combined-signal) score as the final, honest confidence
-    that this is a genuine joint anomaly rather than one noisy metric."""
-    if err_batch_n >= MIN_BATCH_FOR_ERROR_Z:
-        err_detail = (f"{err_rate*100:.1f}% failing vs a {baseline_err_rate*100:.1f}% baseline, "
-                      f"{err_z:.1f} standard errors above it (this tick's {err_batch_n} requests)")
+async def _describe_incident(sid: str, endpoint: str, event: dict) -> dict:
+    window = await state.get_feature_window(sid, endpoint)
+    mv_score, mv_confidence = _multivariate_anomaly(window)
+    kind = ALERT_TYPE[event["signal"]]
+    rate, usual = event["rate"], event["baseline_rate"]
+    started = max(0, round(event["at"] - event["onset"]))
+    anomaly = {
+        "detected_at": _timestamp(),
+        "anomaly_type": kind,
+        "endpoint": endpoint,
+        "root_cause_chain": _build_evidence_chain(event, mv_confidence),
+        "multivariate_score": round(mv_score, 3),
+        "started_seconds_ago": started,
+    }
+    if kind == "latency_spike":
+        forecast = holt_linear_forecast([row[0] for row in window], PREDICTION_WINDOW)
+        slower = event["p95"] / max(event["baseline_p95"], 0.01)
+        big = event["p50"] >= 3 * event["baseline_p50"] and event["p50"] - event["baseline_p50"] >= 100
+        anomaly |= {
+            "severity": "critical" if big else "warning",
+            "description": (f"Slower than this endpoint's own normal: p95 {event['p95']:.0f}ms vs {event['baseline_p95']:.0f}ms "
+                            f"({slower:.1f}x), median {event['p50']:.0f}ms vs {event['baseline_p50']:.0f}ms. "
+                            f"Began about {started}s ago. Forecast average: {forecast:.0f}ms in {PREDICTION_WINDOW}s."),
+            "avg_latency": round(window[-1][0], 1) if window else None,
+            "p95_latency": round(event["p95"], 1),
+            "baseline_p95": round(event["baseline_p95"], 1),
+            "predicted_latency": round(max(0.0, forecast), 1),
+        }
     else:
-        # Too few requests in one tick for a z-test to mean anything - report
-        # the plain rates and don't claim a sigma value we can't back up.
-        err_detail = f"{err_rate*100:.1f}% failing vs a {baseline_err_rate*100:.1f}% baseline over the recent window"
-    signals = [
-        ("Latency",    lat_z, lat_confidence, f"{avg_latency:.0f}ms avg, {lat_z:.1f} robust-σ from this endpoint's own recent baseline"),
-        ("Error rate", err_z, err_confidence, err_detail),
-    ]
-    signals.sort(key=lambda s: abs(s[1]), reverse=True)
+        against = (f"above the fixed {ANOMALY_ERROR_RATE_THRESHOLD * 100:.0f}% limit" if event["signal"] == "failure_limit"
+                   else f"vs a normal {usual * 100:.1f}%")
+        anomaly |= {
+            "severity": "critical" if rate >= 0.35 else "warning",
+            "description": f"Error surge: {rate * 100:.1f}% of {event['requests']} requests failing, {against}. Began about {started}s ago.",
+            "error_rate": round(rate, 3),
+            "baseline_error_rate": round(usual, 4),
+        }
+    return anomaly
 
-    chain = []
-    for name, z, confidence, detail in signals:
-        # A deviation counts as a contributor if it is >= 1 sigma on its own
-        # scale, OR (error rate only) if the windowed error rate itself crossed
-        # the detection threshold - the alert fired on that rate, so leaving
-        # it out of its own explanation would be wrong even when the single
-        # tick was too small for a z-test.
-        crossed_threshold = name == "Error rate" and err_rate > ERROR_RATE_THRESHOLD
-        if abs(z) < 1.0 and not crossed_threshold:
-            continue  # not a meaningful contributor — don't manufacture a step for it
-        chain.append({
-            "step": len(chain) + 1,
-            "component": name,
-            "signal": detail,
-            "confidence": confidence,
-        })
 
+def _build_evidence_chain(event: dict, mv_confidence: float = 0.0) -> list[dict]:
+    """What the alert rests on. Every number is measured from this endpoint's
+    own requests since the change began, next to its own healthy baseline."""
+    sure, kind = _confidence(event["evidence"]), ALERT_TYPE[event["signal"]]
+    if event["signal"] == "failure_limit":
+        first = ("Error rate", f"{event['rate'] * 100:.1f}% of {event['requests']} requests failed in the last minute, "
+                               f"over the fixed {ANOMALY_ERROR_RATE_THRESHOLD * 100:.0f}% limit")
+    elif event["signal"] in ("errors", "error_burst"):
+        first = ("Error rate", f"{event['rate'] * 100:.1f}% of {event['requests']} requests failed vs a "
+                               f"{event['baseline_rate'] * 100:.1f}% baseline")
+    else:
+        first = ("Latency", f"{event['rate'] * 100:.0f}% of {event['requests']} requests took over {event['limit_ms']:.0f}ms, "
+                            f"normally {event['baseline_rate'] * 100:.1f}% do")
+    steps = [(*first, sure)]
+    if kind == "error_surge" and event["p95"] > 1.5 * event["baseline_p95"] > 0:
+        steps.append(("Latency", f"p95 also rose from {event['baseline_p95']:.0f}ms to {event['p95']:.0f}ms", sure))
+    if event["signal"] != "failure_limit":
+        steps.append(("Sustained change (CUSUM)",
+                      f"Accumulated evidence {event['evidence']:.0f}, alert threshold {event['threshold']:.0f}: "
+                      "a lasting change rather than a single odd request", sure))
     if mv_confidence > 0:
-        chain.append({
-            "step": len(chain) + 1,
-            "component": "Combined signal (Isolation Forest)",
-            "signal": f"Joint latency+error+traffic pattern is more anomalous than {mv_confidence*100:.0f}% of this endpoint's own recent behavior (score {mv_score:.2f})",
-            "confidence": mv_confidence,
-        })
+        steps.append(("Combined signal (Isolation Forest)",
+                      f"Latency, errors and traffic together are more unusual than {mv_confidence * 100:.0f}% of recent ticks",
+                      mv_confidence))
+    return [{"step": i, "component": c, "signal": s, "confidence": p} for i, (c, s, p) in enumerate(steps, 1)]
 
-    if cusum_fired:
-        chain.append({
-            "step": len(chain) + 1,
-            "component": "Sustained shift (CUSUM)",
-            "signal": f"Behavior has persistently changed, not just this tick — cumulative deviation {cusum_mag:.1f}σ over the recent window",
-            "confidence": round(min(0.99, cusum_mag / 20), 2),
-        })
 
-    if seasonal_fit is not None and abs(seasonal_z) > 1.0:
-        chain.append({
-            "step": len(chain) + 1,
-            "component": "Seasonal baseline (Holt-Winters)",
-            "signal": f"{avg_latency:.0f}ms vs {seasonal_fit['expected']:.0f}ms expected for this point in the daily/weekly traffic cycle ({seasonal_z:+.1f}σ from the seasonal model)",
-            "confidence": round(min(0.99, abs(seasonal_z) / 6), 2),
-        })
+# health ---------------------------------------------------------------------
+async def _load_detectors(sid: str) -> dict[str, RequestDetector]:
+    saved = await state.load_models(sid, "requests", await state.get_known_endpoints(sid))
+    return {ep: RequestDetector(s, **DETECTOR_SETTINGS) for ep, s in sorted(saved.items()) if s}
 
-    if not chain:
-        chain.append({
-            "step": 1,
-            "component": endpoint,
-            "signal": "Threshold crossed but no single metric stands out strongly — likely a borderline or transient blip",
-            "confidence": 0.3,
-        })
-
-    return chain
 
 async def get_health_snapshot(sid: str) -> dict:
-    """Current health of all endpoints this session has generated traffic
-    for, with uptime percentage."""
+    """Current health of every endpoint this session has traffic for. Once an
+    endpoint's normal is known, "slow" means slow for that endpoint; before
+    that, fixed limits stand in."""
+    detectors = await _load_detectors(sid)
+    windows = await state.get_windows(sid, list(detectors))
     snapshot = {}
-    for endpoint in await state.get_known_endpoints(sid):
-        latency_window = await state.get_window(state.latency_key(sid, endpoint))
-        error_window   = await state.get_window(state.error_key(sid, endpoint))
-        if not latency_window:
+    for endpoint, detector in detectors.items():
+        latencies, statuses = windows[endpoint]
+        if not latencies:
             continue
+        err_rate, avg = _error_rate(statuses), float(np.mean(latencies))
+        failing = sum(map(_is_service_failure, statuses)) / len(statuses)
+        base = detector.baseline() if detector.ready else None
+        incident = detector.incident()
 
-        err_rate = _error_rate(error_window)
-        avg_lat  = float(np.mean(latency_window))
-
-        status = "healthy"
-        if err_rate > 0.28 or avg_lat > 600:
+        if incident and (incident["impact"] == "critical" or failing > 0.28):
             status = "critical"
-        elif err_rate > 0.08 or avg_lat > 200:
+        elif failing > 0.28 or (base is None and avg > 600):
+            status = "critical"
+        elif incident or failing > 0.08 or (base is None and avg > 200):
             status = "degraded"
+        else:
+            status = "healthy"
 
-        # Uptime = success requests / total requests
-        total   = len(error_window)
-        errors  = sum(1 for x in error_window if x >= 400)
-        uptime  = round(((total - errors) / total) * 100, 1) if total > 0 else 100.0
-
-        p95 = round(float(np.percentile(latency_window, 95)), 1) if len(latency_window) >= 5 else round(avg_lat, 1)
-
+        uptime = round((1 - err_rate) * 100, 1)
         snapshot[endpoint] = {
             "status":         status,
-            "avg_latency_ms": round(avg_lat, 1),
-            "p95_latency_ms": p95,
+            "avg_latency_ms": round(avg, 1),
+            "p95_latency_ms": round(float(np.percentile(latencies, 95)), 1) if len(latencies) >= 5 else round(avg, 1),
             "error_rate":     round(err_rate, 3),
             "uptime_pct":     uptime,
             "error_budget_remaining_pct": round(error_budget_remaining(SLO_TARGET, uptime / 100) * 100, 1),
             "burn_rate":      round(burn_rate(SLO_TARGET, err_rate), 2),
-            "sample_size":    len(latency_window),
+            "sample_size":    len(latencies),
+            "learning":       base is None,
+            "normal_p50_ms":  round(base["p50"], 1) if base else None,
+            "normal_p95_ms":  round(base["p95"], 1) if base else None,
+            "incident_seconds": round(state.now() - incident["since"]) if incident else None,
         }
     return snapshot
 
-async def run_anomaly_scan(sid: str, broadcast_fn):
-    """Periodic scan to catch cross-endpoint cascade failures within one session."""
-    snapshot            = await get_health_snapshot(sid)
-    critical_endpoints  = [ep for ep, s in snapshot.items() if s["status"] == "critical"]
-    total_endpoints     = len(snapshot) or 1
 
+# cross-endpoint -------------------------------------------------------------
+def rank_origins(incidents: dict[str, dict]) -> list[tuple[str, float]]:
+    """Order simultaneously failing endpoints by how likely each is to be where
+    the trouble started: the one whose p95 (or error rate) grew most RELATIVE
+    TO ITS OWN NORMAL. Callers of a broken service also slow down, but they
+    were slower to begin with, so their relative change is smaller. Returns
+    (endpoint, growth factor), most likely origin first."""
+    def growth(i: dict) -> float:
+        latency = max(i["p95"], 5.0) / max(i["baseline_p95"], 5.0)
+        errors = (i["error_rate"] + 0.02) / (i["baseline_error_rate"] + 0.02)
+        return max(latency, errors)
+    return sorted(((ep, growth(i)) for ep, i in incidents.items()), key=lambda x: -x[1])
+
+
+async def run_anomaly_scan(sid: str, broadcast_fn) -> list[dict]:
+    """Checks that look across endpoints or over longer spans than one tick.
+    Stores and broadcasts what it finds, and returns the new anomalies."""
+    found = await _scan_traffic(sid, broadcast_fn)
+    detectors = await _load_detectors(sid)
+    incidents = {ep: i for ep, d in detectors.items() if (i := d.incident())}
+    cascade = await _cascade(sid, incidents, len(detectors), broadcast_fn)
+    if cascade:
+        found.append(cascade)
+    for anomaly in found:
+        anomaly["id"] = await insert_anomaly(sid, anomaly)
+        await broadcast_fn({"type": "anomaly", "data": anomaly})
+    return found
+
+
+async def _cascade(sid: str, incidents: dict[str, dict], total: int, broadcast_fn) -> dict | None:
     key = "multi_endpoint_cascade"
-    if len(critical_endpoints) >= 2:
-        if await state.get_active_anomaly(sid, key) is None:
-            affected_str = ", ".join(critical_endpoints[:3])
-            # A real, computed number — the actual fraction of monitored
-            # endpoints currently critical — not a hand-picked constant.
-            cascade_confidence = round(len(critical_endpoints) / total_endpoints, 2)
-            anomaly = {
-                "detected_at":     datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-                "anomaly_type":    "cascade_failure",
-                "severity":        "critical",
-                "endpoint":        "multiple",
-                "description":     f"Cascade failure across {len(critical_endpoints)} endpoints ({affected_str}{'...' if len(critical_endpoints)>3 else ''}). Simultaneous failure across independently-monitored services suggests a shared dependency rather than isolated bugs.",
-                "root_cause_chain": [
-                    {"step": 1, "component": "Cross-endpoint correlation", "signal": f"{len(critical_endpoints)} of {total_endpoints} monitored endpoints critical simultaneously ({cascade_confidence*100:.0f}% of the fleet)", "confidence": cascade_confidence},
-                    {"step": 2, "component": "Affected endpoints", "signal": affected_str, "confidence": cascade_confidence},
-                ],
-                "affected_endpoints": critical_endpoints,
-            }
-            await state.set_active_anomaly(sid, key, anomaly)
-            anomaly_id = await insert_anomaly(sid, anomaly)
-            anomaly["id"] = anomaly_id
-            await broadcast_fn({"type": "anomaly", "data": anomaly})
-    elif await state.get_active_anomaly(sid, key) is not None:
-        await state.clear_active_anomaly(sid, key)
+    active = await state.get_active_anomaly(sid, key)
+    serious = [ep for ep, i in incidents.items() if i["impact"] == "critical"]
+    if active:
+        if len(incidents) < 2:
+            await state.clear_active_anomaly(sid, key)
+            await _announce_end(sid, "multiple", ["cascade_failure"], broadcast_fn)
+        return None
+    if len(incidents) < 2 or not serious:
+        return None
+    ranked = rank_origins(incidents)
+    origin, factor = ranked[0]
+    names = [ep for ep, _ in ranked]
+    basis = "its own normal" if incidents[origin].get("learned", True) else "its first readings (normal not learned yet)"
+    share = round(len(names) / max(total, 1), 2)
+    # How far the leader is ahead of the runner-up, as a share of the two.
+    lead = round(factor / (factor + ranked[1][1]), 2)
+    anomaly = {
+        "detected_at": _timestamp(),
+        "anomaly_type": "cascade_failure",
+        "severity": "critical",
+        "endpoint": "multiple",
+        "description": (f"{len(names)} endpoints are failing together ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''}). "
+                        f"Most likely origin: {origin}, which changed most relative to {basis} ({factor:.1f}x)."),
+        "root_cause_chain": [
+            {"step": 1, "component": f"Likely origin: {origin}", "confidence": lead,
+             "signal": f"Changed {factor:.1f}x from {basis}; next is {ranked[1][0]} at {ranked[1][1]:.1f}x"},
+            {"step": 2, "component": "Affected endpoints", "confidence": share,
+             "signal": f"{', '.join(names)} ({len(names)} of {total} monitored)"},
+        ],
+        "affected_endpoints": names,
+        "origin": origin,
+    }
+    await state.set_active_anomaly(sid, key, anomaly)
+    return anomaly
+
+
+async def _announce_end(sid: str, endpoint: str, types: list[str], broadcast_fn) -> None:
+    at = _timestamp()
+    ids = await resolve_anomalies(sid, endpoint, types, at)
+    await broadcast_fn({"type": "resolved", "data": {"endpoint": endpoint, "ids": ids, "resolved_at": at}})
+
+
+# traffic volume -------------------------------------------------------------
+def bucket_plan(sid: str) -> tuple[int, int]:
+    """(seconds per bucket, buckets per day). Real sessions use real minutes and
+    days; the simulator runs on its own compressed day."""
+    return (60, 1440) if is_live_session(sid) else (SIM_DAY_SECONDS // BUCKETS_PER_DAY, BUCKETS_PER_DAY)
+
+
+async def _scan_traffic(sid: str, broadcast_fn) -> list[dict]:
+    """Once per closed time bucket: is each endpoint getting the traffic it
+    usually gets at this time of day? Catches the failure no latency or error
+    check can see, requests that never arrive."""
+    seconds, per_day = bucket_plan(sid)
+    bucket = int(state.now() // seconds) - 1
+    if not await state.claim(sid, f"bucket:{bucket}"):
+        return []
+    endpoints = await state.get_known_endpoints(sid)
+    if not endpoints:
+        return []
+    totals = await state.get_buckets(sid, bucket, endpoints)
+    saved = await state.load_models(sid, "traffic", endpoints)
+    models, found = {}, []
+    for endpoint in endpoints:
+        detector = MetricDetector(per_day, saved[endpoint], counts=True, min_change=0.4)
+        if saved[endpoint] is None:
+            for index, requests in await get_traffic_history(sid, endpoint, per_day * BUCKET_HISTORY_DAYS):
+                detector.update(index, requests)
+        count = totals[endpoint]["requests"]
+        result = detector.update(bucket, count)
+        models[endpoint] = detector.to_state()
+        if result["event"] == "opened":
+            found.append(_describe_traffic(endpoint, count, seconds, result))
+        elif result["event"] == "resolved":
+            await _announce_end(sid, endpoint, ["traffic_drop", "traffic_surge"], broadcast_fn)
+    await state.save_models(sid, "traffic", models)
+    await upsert_seasonal_buckets(sid, bucket, [
+        (ep, t["latency"] / t["requests"] if t["requests"] else 0.0,
+         t["errors"] / t["requests"] if t["requests"] else 0.0, t["requests"]) for ep, t in totals.items()])
+    if bucket % per_day == 0:
+        await prune_old_buckets(sid, bucket - per_day * BUCKET_HISTORY_DAYS)
+    return found
+
+
+def _describe_traffic(endpoint: str, count: float, seconds: int, result: dict) -> dict:
+    expected = max(0.0, result["expected"])
+    dropped = result["direction"] == "below"
+    basis = "for this time of day" if result["seasonal"] else "from recent traffic"
+    return {
+        "detected_at": _timestamp(),
+        "anomaly_type": "traffic_drop" if dropped else "traffic_surge",
+        "severity": "critical" if dropped and count <= 0.1 * expected else "warning",
+        "endpoint": endpoint,
+        "description": (f"Traffic {'drop' if dropped else 'surge'}: {count:.0f} requests in {seconds}s, "
+                        f"about {expected:.0f} expected {basis}."),
+        "root_cause_chain": [{
+            "step": 1, "component": "Traffic volume", "confidence": round(min(0.99, max(0.0, 1 - 1 / max(abs(result["z"]), 1.0) ** 2)), 2),
+            "signal": f"{count:.0f} requests vs {expected:.0f} expected {basis}, {abs(result['z']):.1f}x its usual variation",
+        }],
+        "requests": count,
+        "expected_requests": round(expected, 1),
+    }

@@ -73,14 +73,14 @@ See [Monitoring Your Own API](#monitoring-your-own-api) for the second one.
                  |
                  v
    Detector, per endpoint, per session:
-     60 second sliding windows in Redis (time based, not count based)
-     robust z-score, Isolation Forest, CUSUM, binomial error test,
-     Holt forecast, Holt-Winters seasonal baseline
+     learns that endpoint's own normal, from every single request
+     sequential tests (CUSUM) for slower, much slower and failing requests
+     a daily traffic profile that notices when requests stop arriving
                  |
         anomaly raised? ---> evidence chain ---> GPT-OSS 120B analysis (Groq)
                  |
                  v
-   WebSocket broadcast  --->  React dashboard (per-session, real time)
+   Redis pub/sub  --->  every worker  --->  WebSocket  --->  React dashboard
 ```
 
 Every piece of state, in Postgres, in Redis, and in the WebSocket fan-out, is scoped to a session id. Two visitors on the same server never see each other's data, scenarios, or alerts.
@@ -89,26 +89,64 @@ Every piece of state, in Postgres, in Redis, and in the WebSocket fan-out, is sc
 
 ## Detection Methods
 
-No single statistic catches every kind of failure, so the detector layers several, each chosen for a different failure shape.
+There are no fixed latency limits to tune. Each endpoint is compared with its own learned normal, so a 10 ms endpoint that slows to 60 ms is an incident and a report that always takes 2 seconds is not.
 
-| Method | Catches | Why this one |
+| Layer | Question it answers | How |
 |---|---|---|
-| **Robust z-score** (median and MAD, cutoff 3.5, Iglewicz and Hoaglin 1993) | A single tick whose average latency is far outside the endpoint's normal range | A mean and standard deviation baseline is dragged toward the very outliers it is trying to detect. Median and MAD are not. |
-| **Isolation Forest** (scikit-learn) on `[avg latency, error rate, request count]` | Correlated deviations, where latency and errors are both mildly off together | Each metric alone can look unremarkable; the joint pattern does not. |
-| **CUSUM** (Page, 1954) on per-tick averages | A persistent shift to a new level, even one that never produces a single extreme tick. A very gradual drift is caught only once enough of it has accumulated, which is the price of the high threshold | Structurally different from a point detector. Its threshold (10) was chosen by simulation: 0% false positives on 200 noise trials and 100% detection of a real shift, where the textbook value of 5 gave 9.5% false positives. |
-| **One-proportion z-test** | Error surges, with the evidence expressed as standard errors above the endpoint's own baseline error rate | Error rate is a proportion, so the correct yardstick is the binomial standard error, not a z-score of status code numbers. |
-| **Absolute error-rate floor** (15% by default) | Error surges, regardless of what the windows look like | A self-referential window can adapt to a sustained failure; a fixed floor cannot. |
-| **Holt linear smoothing** | Short-horizon forecast ("where is latency heading in 5 seconds") | Down-weights old points, so it reacts to a slope change faster than ordinary least squares. |
-| **Holt-Winters** (statsmodels) | Behavior that is abnormal for this point in the daily and weekly traffic cycle | Needs two full seasonal cycles of history and reports nothing until it has them. |
-| **Cross-endpoint correlation** | Cascade failures: 2 or more endpoints critical at once points to a shared dependency | Cheap and explainable. |
-| **SLO error budget and burn rate** | How fast the allowed failures are being spent, per endpoint (99% target by default) | The standard SRE way to say how urgent a failure is. |
+| **Learned normal** | What is usual for this endpoint? | A decayed histogram of individual latencies plus an error rate. New data waits in quarantine before it is learned, so the start of an incident never teaches the detector that failure is normal. |
+| **Latency shift** | Are most requests slower? | Counts requests above twice the learned median, tested with a CUSUM of log-likelihood ratios (Page, 1954) |
+| **Latency tail** | Is a minority of requests much slower? | The same test on requests above 2.5 times the learned p95 |
+| **Errors** | Are more requests failing than usual? | The same test on 4xx and 5xx, in a sensitive version for small lasting rises and a fast version for outages |
+| **Fixed failure limit** (15% by default) | Is it failing no matter what is "normal"? | 5xx, 408 and 429 over the last minute. Works from the first requests, before a normal is known. |
+| **Traffic volume** | Did requests stop, or flood in? | A daily profile with a recent offset. An endpoint that nobody can reach produces no slow requests and no errors, so no other layer can see it. |
+| **Cascade and origin** | Several endpoints fail: where did it start? | Ranks them by how far each moved from its own normal, not by which is slowest |
+| **Isolation Forest** | Is the combination of latency, errors and traffic unusual? | Supporting evidence on an alert, never an alert by itself |
+| **Holt smoothing** | Where is latency heading in the next seconds? | Short forecast for the dashboard |
+| **SLO error budget and burn rate** | How urgent is it? | Standard SRE accounting, 99% target by default |
 
-Two design rules run through all of it:
+What keeps it quiet:
 
-- **A value is never scored against a baseline that already contains it.** The baseline is read before the new batch is added. An earlier version of this detector did the opposite and measurably under-reported real spikes; a test pins the fix.
-- **When there is not enough data, say so.** Every statistic returns "no claim" below its minimum sample size instead of inventing a number.
+- **Evidence accumulates.** One odd request cannot open an incident; a real change does so within seconds.
+- **It knows how much an endpoint wanders.** Slow swings in healthy traffic widen that endpoint's tolerance.
+- **It becomes careful after repeated alerts.** Each alert raises that endpoint's bar for a while.
+- **Incidents end.** An incident opens once, is marked resolved when the endpoint recovers, and a later failure is reported again. A change that lasts 30 minutes is accepted as the new normal, unless the endpoint is failing.
 
-Seasonality runs on a compressed clock (a simulated day is 3 real minutes) so it can be watched and tested within one sitting.
+---
+
+## Results on Real Incident Data
+
+Measured on public data with `backend/scripts/benchmark_real_data.py`, which explains where to get the data and how to repeat this.
+
+**Injected faults in three microservice applications** ([RCAEval](https://zenodo.org/records/14590730)). "Previous" is the detector this one replaced. A detector that alerts constantly finds everything, so the chance column shows what each false-alert rate would hit by luck.
+
+| | Online Boutique (75 faults) | Sock Shop (125) | Train Ticket (125) |
+|---|---|---|---|
+| Alert on the faulty service | 68% (chance 19%) | 86% (chance 0%) | 59% (chance 0%) |
+| Previous | 80% (chance 81%) | 86% (chance 3%) | 69% (chance 11%) |
+| False alerts per service-hour | 2.05 | 0.05 | 0.04 |
+| Previous | 16.72 | 0.26 | 1.14 |
+| Origin named correctly, of detected faults | 78% (chance 10%) | 96% (chance 12%) | 68% (chance 4%) |
+| Median time to first alert | 30 s | 25 s | 34 s |
+
+Alert on the faulty service, by type of fault:
+
+| | CPU | Memory | Disk | Network delay | Packet loss |
+|---|---|---|---|---|---|
+| Online Boutique | 40% | 87% | 73% | 100% | 40% |
+| Sock Shop | 96% | 100% | 56% | 100% | 80% |
+| Train Ticket | 28% | 88% | 4% | 96% | 80% |
+
+The previous detector caught more CPU and disk faults on Train Ticket (52% and 40%), at about 28 times the false alerts. On Online Boutique, whose traffic is very noisy, 2 false alerts per service-hour is still too many, and "some service alerted" (77%) is no better than chance (87%); only the alert on the right service carries information there.
+
+**Labelled production metrics** ([KPI](https://github.com/NetManAIOps/KPI-Anomaly-Detection), 14 metrics, 178 events), for the metric detector behind the traffic layer:
+
+| | Events caught promptly | False alerts per metric per day | Precision |
+|---|---|---|---|
+| Metric detector | 44% | 0.10 | 68% |
+| Rolling robust z-score, cutoff 3.5 | 71% | 9.09 | 3% |
+| Rolling robust z-score, cutoff 15 | 39% | 0.20 | 47% |
+
+How far to trust this: settings were chosen on other Online Boutique repeats and the other half of the KPI metrics. Sock Shop was looked at during development; Train Ticket was measured only once the detector was finished. RCAEval publishes percentiles per second, so single requests are redrawn from them.
 
 ---
 
@@ -168,7 +206,7 @@ Rules, all enforced server side:
 |---|---|
 | **Backend** | Python 3.11, FastAPI, asyncpg, redis-py (asyncio), WebSockets, Server-Sent Events |
 | **AI** | Groq Cloud, GPT-OSS 120B, async client |
-| **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt, Holt-Winters) |
+| **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt) |
 | **Frontend** | React 18, Vite, Recharts, Canvas API |
 | **Storage** | PostgreSQL for durable logs and anomalies, Redis for hot sliding-window state and scenario control |
 | **Delivery** | Docker Compose, GitHub Actions, CodeQL, Dependabot, config for Vercel (frontend) and Railway (backend) |
@@ -243,11 +281,11 @@ Set these in `backend/.env`. Every detection threshold is validated at startup; 
 | `MAX_SESSIONS` | `500` | Ceiling on concurrent sessions |
 | `SENTINEL_LOG_RPS` | `30` | Simulator requests per second per session; `0` disables the simulator |
 | `SENTINEL_SLO_TARGET` | `0.99` | Success-ratio target behind error budget and burn rate |
-| `SENTINEL_ANOMALY_ZSCORE_THRESHOLD` | `3.5` | Robust z-score that flags a latency spike |
-| `SENTINEL_ANOMALY_ZSCORE_CLEAR_THRESHOLD` | `1.5` | Robust z-score below which a latency alert clears |
-| `SENTINEL_ANOMALY_ERROR_RATE_THRESHOLD` | `0.15` | Error-rate fraction that flags an error surge |
+| `SENTINEL_ANOMALY_EVIDENCE_THRESHOLD` | `18` | Evidence needed to open an incident. Lower alerts sooner and more often |
+| `WEB_CONCURRENCY` | `1` | Number of backend workers; they share sessions through Redis |
+| `SENTINEL_ANOMALY_ERROR_RATE_THRESHOLD` | `0.15` | Fraction of 5xx, 408 and 429 over a minute that is always an incident |
 | `SENTINEL_ANOMALY_ERROR_RATE_CLEAR_THRESHOLD` | `0.05` | Error-rate fraction below which an error alert clears |
-| `SENTINEL_ANOMALY_LATENCY_THRESHOLD_MS` | `250` | Minimum average latency to count as a latency spike |
+| `SENTINEL_ANOMALY_LATENCY_THRESHOLD_MS` | `0` | Optional floor: no latency incident while p95 is below this |
 
 ---
 
@@ -308,8 +346,10 @@ Tests run against a real Postgres (`sentinel_test`) and a real Redis (logical da
 
 What is covered:
 
-- The detection math against synthetic ground truth with hand-computed expected values (robust z-score, Isolation Forest, CUSUM, Holt, Holt-Winters, the proportion test, SLO accounting)
-- Regression tests pinned to real bugs found during development (baseline pollution, count-based windows, a miscalibrated CUSUM threshold, zero-variance baselines)
+- The detection math: learned percentiles, shifts, tails, error rises, recovery, quarantine, adoption of a new normal, daily traffic profiles, Holt, SLO accounting
+- The whole detection path on a simulated clock, including incidents that resolve and then happen again, cascades and traffic that stops
+- Several workers sharing a session: leases, event order, one detection per tick
+- Regression tests pinned to real bugs found during development
 - Session isolation between simultaneous visitors, and the rate limit, session cap, and proxy-trust behavior
 - The ingest endpoint: validation, size caps, endpoint caps, end-to-end detection, API key lockdown
 - The task supervisor's restart, backoff, and cancellation behavior
@@ -322,14 +362,16 @@ CI runs three jobs on every push and pull request: backend (ruff and pytest agai
 
 Stated plainly, because they shape how to read the results.
 
-- **The demo data is synthetic.** The simulator is realistic but invented, and the default thresholds were tuned against it. For real traffic, expect to tune them (all are environment variables).
-- **Windows are self-referential.** Over a 60 second window, a sustained failure eventually becomes the window's own normal, which blunts the z-score. That is why the absolute error-rate floor, CUSUM, and the seasonal model run alongside it.
-- **Seasonality needs history.** The Holt-Winters baseline stays silent until it has two full simulated days (about 6 real minutes) for an endpoint.
+- **Faults that do not change latency, errors or traffic are invisible.** Sentinel sees requests, not CPU, disk or memory. The CPU and disk rows above show it.
+- **It needs a minute to learn.** Until an endpoint has 60 requests over 60 seconds, only the fixed failure limit applies.
+- **Origin ranking is a statistical hint**, not proof. It knows nothing about which service calls which.
+- **The traffic layer needs two days** of real history (6 minutes in the demo, whose day lasts 3 minutes).
+- **The demo data is synthetic**, and the simulated failures are easier to find than real ones.
 - **Sessions are not authenticated.** A session id is an unguessable-by-default identifier, not a credential. Treat it like an unlisted URL.
-- **Single process.** The session registry and WebSocket fan-out live in process memory. Scaling out means sticky routing or moving them to Redis pub/sub.
+- **Workers share Redis and Postgres.** Set `WEB_CONCURRENCY` to run several; detection for a session runs on one worker at a time and events reach every worker. Redis and Postgres themselves are single instances here.
 - **Fixed-window rate limiting** can admit up to roughly twice the limit across a window boundary.
 - **Prompt-injection defenses are heuristic.**
-- **AI analysis depends on an external API** and degrades to a plain "unavailable" message when no key is configured.
+- **AI analysis depends on an external API** and falls back to a summary built from the measured facts when it cannot be reached.
 
 ---
 
@@ -339,11 +381,14 @@ Stated plainly, because they shape how to read the results.
 sentinel/
 +-- backend/
 |   +-- main.py              # FastAPI app: routes, session identity, WebSocket manager, ingest, SSE chat
-|   +-- anomaly_detector.py  # Layered detector, evidence chains, health snapshot, cascade scan
-|   +-- seasonal.py          # Holt forecast, Holt-Winters baseline, CUSUM
+|   +-- anomaly_detector.py  # Connects detectors to storage: incidents, evidence, health, cascades
+|   +-- request_detector.py  # Learned normal and sequential tests for one endpoint (pure math)
+|   +-- metric_detector.py   # Daily profile detector, used for traffic volume (pure math)
+|   +-- seasonal.py          # Holt forecast
+|   +-- scripts/             # Simulator evaluation and the real-data benchmark
 |   +-- slo.py               # Error budget and burn rate (pure math)
 |   +-- log_generator.py     # Traffic simulator and the 5 failure scenarios
-|   +-- state.py             # Redis: time-windowed sliding windows, feature rows, scenario state
+|   +-- state.py             # Redis: windows, learned models, locks and leases, event relay
 |   +-- db.py                # PostgreSQL via asyncpg: logs, anomalies, seasonal buckets, pruning
 |   +-- ai_agent.py          # Groq integration: analysis, streaming chat, incident reports
 |   +-- prompt_guard.py      # Heuristic prompt-injection detection and input wrapping

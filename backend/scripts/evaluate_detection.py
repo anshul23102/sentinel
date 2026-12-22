@@ -41,7 +41,7 @@ import state  # noqa: E402
 from anomaly_detector import process_log_batch, run_anomaly_scan  # noqa: E402
 
 START_EPOCH = 1_800_000_000.0  # arbitrary fixed start so runs are comparable
-REAL_ANOMALY_TYPES = {"latency_spike", "error_surge", "changepoint", "cascade_failure"}
+REAL_ANOMALY_TYPES = {"latency_spike", "error_surge", "cascade_failure"}
 
 
 class SimClock:
@@ -148,13 +148,14 @@ async def main() -> None:
     parser.add_argument("--rps", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=120, help="healthy seconds before measuring or injecting")
     parser.add_argument("--window", type=int, default=90, help="seconds allowed to detect after injection")
+    parser.add_argument("--seed", type=int, default=0, help="offset, so parallel runs measure different trials")
     parser.add_argument("--json", action="store_true", help="print machine-readable results only")
     args = parser.parse_args()
 
     await db.init_db()
     results: dict = {"config": vars(args), "normal": {}, "scenarios": {}}
 
-    normal = [await run_normal_trial(100 + i, args.normal_minutes, args.rps, args.warmup)
+    normal = [await run_normal_trial(100 + args.seed + i, args.normal_minutes, args.rps, args.warmup)
               for i in range(args.normal_trials)]
     total_seconds = sum(t["seconds"] for t in normal)
     all_alerts = [a for t in normal for a in t["alerts"]]
@@ -170,7 +171,7 @@ async def main() -> None:
     }
 
     for name in ("db_slowdown", "memory_leak", "rate_limit_cascade", "network_partition"):
-        trials = [await run_scenario_trial(name, 200 + i, args.rps, args.warmup, args.window)
+        trials = [await run_scenario_trial(name, 200 + args.seed + i, args.rps, args.warmup, args.window)
                   for i in range(args.trials)]
         times = [t["seconds"] for t in trials if t["detected"]]
         first: dict[str, int] = {}
@@ -180,7 +181,7 @@ async def main() -> None:
         results["scenarios"][name] = {
             "trials": len(trials),
             "detected": len(times),
-            "detection_rate": round(len(times) / len(trials), 2),
+            "detection_rate": round(len(times) / len(trials), 2) if trials else None,
             "median_seconds_to_detect": statistics.median(times) if times else None,
             "p90_seconds_to_detect": _pct(times, 0.9) if times else None,
             "max_seconds_to_detect": max(times) if times else None,

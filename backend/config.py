@@ -25,12 +25,9 @@ def _load_float(name: str, default: float, validator) -> float:
     return validator(value, name)
 
 
-def _validate_zscore(value: float, name: str) -> float:
+def _validate_positive(value: float, name: str) -> float:
     if value <= 0:
-        raise ValueError(
-            f"{name} must be positive (got {value}). "
-            f"A Z-score threshold must be greater than zero."
-        )
+        raise ValueError(f"{name} must be positive (got {value}).")
     return value
 
 
@@ -64,18 +61,17 @@ def _validate_clear_vs_detect(clear: float, detect: float, clear_name: str, dete
 # Anomaly detection thresholds
 # ---------------------------------------------------------------------------
 
-#: Robust (median/MAD) z-score above which a latency spike is flagged.
-#: 3.5 is the standard cutoff for the modified z-score (Iglewicz & Hoaglin,
-#: "How to Detect and Handle Outliers", 1993) — not the same scale as a
-#: classic mean/std z-score, which is why this default differs from what a
-#: mean/std-based detector would use.
-ANOMALY_ZSCORE_THRESHOLD: float = _load_float(
-    "SENTINEL_ANOMALY_ZSCORE_THRESHOLD",
-    3.5,
-    _validate_zscore,
+#: Evidence (log-likelihood ratio, in nats) needed before a change in latency or
+#: errors opens an incident. Higher means fewer and later alerts. 18 was chosen
+#: on the development split of scripts/benchmark_real_data.py.
+ANOMALY_EVIDENCE_THRESHOLD: float = _load_float(
+    "SENTINEL_ANOMALY_EVIDENCE_THRESHOLD",
+    18.0,
+    _validate_positive,
 )
 
-#: Error rate (fraction of 4xx/5xx responses) above which an error surge is flagged.
+#: Share of service failures (5xx, 408, 429) over the last minute that always
+#: raises an error surge, whatever this endpoint's own history says.
 ANOMALY_ERROR_RATE_THRESHOLD: float = _load_float(
     "SENTINEL_ANOMALY_ERROR_RATE_THRESHOLD",
     0.15,
@@ -91,21 +87,15 @@ SLO_TARGET: float = _load_float(
     _validate_slo_target,
 )
 
-#: Minimum average latency (ms) that must be exceeded for a latency spike to be considered.
+#: Optional floor: never alert on latency while p95 stays below this many ms.
+#: Off by default, because "slow" is judged against each endpoint's own normal.
 ANOMALY_LATENCY_THRESHOLD_MS: float = _load_float(
     "SENTINEL_ANOMALY_LATENCY_THRESHOLD_MS",
-    250.0,
+    0.0,
     lambda v, n: _validate_rate(v, n, max_value=10000.0),
 )
 
-#: Z-score below which a previously-firing latency anomaly is cleared.
-ANOMALY_ZSCORE_CLEAR_THRESHOLD: float = _load_float(
-    "SENTINEL_ANOMALY_ZSCORE_CLEAR_THRESHOLD",
-    1.5,
-    lambda v, n: _validate_clear_vs_detect(v, ANOMALY_ZSCORE_THRESHOLD, n, "ANOMALY_ZSCORE_THRESHOLD"),
-)
-
-#: Error rate below which a previously-firing error anomaly is cleared.
+#: Service-failure share below which that fixed-limit alert ends.
 ANOMALY_ERROR_RATE_CLEAR_THRESHOLD: float = _load_float(
     "SENTINEL_ANOMALY_ERROR_RATE_CLEAR_THRESHOLD",
     0.05,

@@ -1,279 +1,183 @@
-import numpy as np
-import pytest
-import math
+"""The production path end to end, against real Postgres and Redis, on a
+simulated clock. The statistics themselves are tested in
+test_request_detector.py and test_metric_detector.py."""
+import random
 
+import pytest
+
+import anomaly_detector
+import db
+import log_generator
+import state
 from anomaly_detector import (
-    _robust_z_series, _robust_z_single, _percentile_confidence, _error_rate,
-    _multivariate_anomaly, process_log_batch, get_health_snapshot,
-    _proportion_z, _rate_percentile, _build_evidence_chain,
-    ERROR_BASELINE_FLOOR, MIN_BATCH_FOR_ERROR_Z,
+    _error_rate, _multivariate_anomaly, get_health_snapshot, process_log_batch, rank_origins, run_anomaly_scan,
 )
 
 
-def test_robust_z_series_flags_a_real_outlier():
-    window = [72.0] * 30 + [900.0]  # one genuine outlier at the end
-    z = _robust_z_series(window)
-    assert z[-1] > 3.5  # crosses MAD_Z_THRESHOLD
-    assert all(abs(v) < 1.0 for v in z[:-1])  # the flat baseline itself isn't flagged
+class World:
+    """A session whose clock only moves when a tick is sent."""
+
+    def __init__(self, sid, monkeypatch):
+        self.sid, self.now, self.rng = sid, 1_800_000_000.0, random.Random(7)
+        self.resolved, self.messages = [], []
+        monkeypatch.setattr(state, "now", lambda: self.now)
+
+    async def run(self, seconds, endpoints, scan_every=0):
+        """`endpoints` maps endpoint -> (median ms, error rate, status, requests)."""
+        found = []
+        for i in range(seconds):
+            logs = [{"endpoint": ep, "latency_ms": ms * self.rng.lognormvariate(0, 0.3),
+                     "status_code": status if self.rng.random() < rate else 200}
+                    for ep, (ms, rate, status, n) in endpoints.items() for _ in range(n)]
+            found += await process_log_batch(self.sid, logs, self.resolved)
+            if scan_every and i % scan_every == 0:
+                found += await run_anomaly_scan(self.sid, self._collect)
+            self.now += 1
+        return found
+
+    async def _collect(self, message):
+        self.messages.append(message)
 
 
-def test_robust_z_series_needs_minimum_samples():
-    assert list(_robust_z_series([1.0, 2.0, 3.0])) == [0.0, 0.0, 0.0]
+@pytest.fixture
+def world(sid, monkeypatch):
+    return World(sid, monkeypatch)
 
 
-def test_robust_z_series_handles_zero_variance():
-    z = _robust_z_series([72.0] * 20)
-    assert all(v == 0.0 for v in z)
-
-
-def test_percentile_confidence_ranks_the_latest_point():
-    # needs >=10 points — _percentile_confidence returns 0.0 below that,
-    # same "not enough history yet" honesty rule used throughout the detector
-    historical = np.array([0.1, 0.2, -0.3, 0.15, 0.05, -0.1, 0.25, -0.2, 0.3, 0.12])
-    conf = _percentile_confidence(current_z=5.0, historical_z_series=historical)
-    assert conf == 1.0  # more extreme than 100% of history
-
-
-def test_baseline_pollution_understates_a_genuine_spike():
-    """Pins a real, high-impact bug independently found while merging
-    upstream PR #19 (which fixed the identical issue in the previous
-    mean/std detector). The real system pushes an entire ~30-item batch into
-    a 60-item window per tick — so comparing against the window AFTER that
-    push means up to ~50% of the 'baseline' is the very spike being
-    evaluated. A single-point version of this test showed no measurable
-    effect (median/MAD is robust up to ~50% contamination, so 1-of-31 barely
-    moves it) — the batch-sized version below is what actually happens, and
-    the effect is dramatic, not theoretical."""
-    baseline = [72.0 + (i % 5) for i in range(30)]        # healthy history
-    spike_batch = [900.0 + (i % 10) for i in range(30)]   # one tick's worth of a real spike
-
-    # OLD (buggy) approach: push the batch first, then read the z of the
-    # latest point from a window that already contains the whole batch.
-    polluted_window = baseline + spike_batch
-    polluted_z = _robust_z_series(polluted_window)[-1]
-
-    # NEW (fixed) approach: score the batch's average against the baseline
-    # BEFORE the batch is added.
-    avg_latency = sum(spike_batch) / len(spike_batch)
-    correct_z = _robust_z_single(avg_latency, baseline)
-
-    assert polluted_z < 3.5    # the bug: a real, severe spike doesn't even cross threshold
-    assert correct_z > 3.5     # the fix: the same spike is correctly detected
-    assert correct_z > polluted_z * 100  # not a marginal difference — a different outcome entirely
+HEALTHY = (40.0, 0.0, 500, 10)
 
 
 def test_error_rate_counts_4xx_and_5xx():
-    window = [200, 200, 404, 500, 200]
-    assert _error_rate(window) == pytest.approx(0.4)
-
-
-def test_error_rate_empty_window():
+    assert _error_rate([200, 200, 404, 500, 200]) == pytest.approx(0.4)
     assert _error_rate([]) == 0.0
 
 
-def test_multivariate_anomaly_needs_minimum_samples():
-    score, conf = _multivariate_anomaly([[70, 0.01, 30]] * 5)
-    assert (score, conf) == (0.0, 0.0)
-
-
-def test_multivariate_anomaly_flags_a_joint_deviation():
-    normal = [[72 + i % 3, 0.01, 30] for i in range(30)]
-    anomalous = normal + [[400, 0.2, 30]]  # latency AND error rate both elevated together
-    score, conf = _multivariate_anomaly(anomalous)
-    assert score > 0
-    assert conf > 0.8
+def test_multivariate_evidence_flags_a_joint_deviation_and_needs_history():
+    assert _multivariate_anomaly([[70, 0.01, 30]] * 5) == (0.0, 0.0)
+    score, confidence = _multivariate_anomaly([[72 + i % 3, 0.01, 30] for i in range(30)] + [[400, 0.2, 30]])
+    assert score > 0 and confidence > 0.8
 
 
 @pytest.mark.asyncio
-async def test_process_log_batch_detects_a_sustained_degradation(sid):
-    """A real finding from development, worth being explicit about: once a
-    SUSTAINED, uniform-magnitude shift fully occupies the 60-sample window,
-    the shifted level becomes the window's own new 'normal', and the
-    self-referential z-score/CUSUM/Isolation-Forest checks can lose
-    sensitivity to it — confirmed directly by isolating a latency-only shift
-    with realistic Gaussian noise (no errors) and watching z oscillate
-    between -2 and 2.4 across 15 full ticks, never crossing the 3.5
-    threshold. That's a genuine, structural property of self-referential
-    sliding-window detection, not a bug introduced by this project.
-
-    What actually makes detection reliable in this system (and in the real,
-    continuously-running demo, verified live) is that a real failure
-    scenario elevates BOTH latency AND error rate together — error_surge
-    fires on an ABSOLUTE floor (err_rate > 15%), which has no such window-
-    saturation weakness. This test mirrors the real db_slowdown scenario's
-    actual shape (elevated latency + 15% error rate) rather than an
-    unrealistically pure, error-free latency shift, and accepts either
-    detection path firing as success — matching how the system is actually
-    designed and verified to work end-to-end."""
-    for _ in range(3):
-        healthy = [
-            {"endpoint": "/api/checkout", "latency_ms": max(8, 72.0 + (i % 20) - 10), "status_code": 200}
-            for i in range(30)
-        ]
-        await process_log_batch(sid, healthy)
-
-    detected = None
-    for _ in range(6):
-        batch = []
-        for i in range(30):
-            is_error = i < 5  # ~15% error rate, matching the real db_slowdown scenario
-            batch.append({
-                "endpoint": "/api/checkout",
-                "latency_ms": max(8, 850.0 + (i % 80) - 40),  # matches base_latency=850, spread ~std=220
-                "status_code": 503 if is_error else 200,
-            })
-        anomalies = await process_log_batch(sid, batch)
-        hit = next((a for a in anomalies if a["anomaly_type"] in ("latency_spike", "error_surge")), None)
-        if hit:
-            detected = hit
-            break
-
-    assert detected is not None
-    assert detected["endpoint"] == "/api/checkout"
-    assert len(detected["root_cause_chain"]) > 0
-    # every confidence value must be a real number in [0, 1], not a placeholder
-    for step in detected["root_cause_chain"]:
-        assert 0.0 <= step["confidence"] <= 1.0
+async def test_healthy_traffic_raises_nothing(world):
+    assert await world.run(150, {"/api/products": HEALTHY}) == []
 
 
 @pytest.mark.asyncio
-async def test_process_log_batch_does_not_false_alarm_on_healthy_traffic(sid):
-    healthy = [
-        {"endpoint": "/api/products", "latency_ms": 70.0 + (i % 5), "status_code": 200}
-        for i in range(60)
-    ]
-    anomalies = await process_log_batch(sid, healthy)
-    assert anomalies == []
+async def test_a_fast_endpoint_slowing_to_120ms_is_an_incident_with_its_own_numbers(world):
+    await world.run(80, {"/api/orders": HEALTHY})
+    found = await world.run(15, {"/api/orders": (160.0, 0.0, 500, 10)})
+    assert [a["anomaly_type"] for a in found] == ["latency_spike"]
+    alert = found[0]
+    assert alert["baseline_p95"] < 100 < alert["p95_latency"]
+    assert alert["root_cause_chain"][0]["component"] == "Latency"
+    assert [s["step"] for s in alert["root_cause_chain"]] == list(range(1, len(alert["root_cause_chain"]) + 1))
+    assert all(0.0 <= s["confidence"] <= 1.0 for s in alert["root_cause_chain"])
 
 
 @pytest.mark.asyncio
-async def test_health_snapshot_reflects_real_traffic(sid):
-    batch = [
-        {"endpoint": "/api/search", "latency_ms": 80.0, "status_code": 200}
-        for _ in range(20)
-    ] + [
-        {"endpoint": "/api/search", "latency_ms": 85.0, "status_code": 500}
-        for _ in range(5)
-    ]
-    await process_log_batch(sid, batch)
-    snapshot = await get_health_snapshot(sid)
-    assert "/api/search" in snapshot
-    assert snapshot["/api/search"]["error_rate"] == pytest.approx(5 / 25, abs=0.01)
+async def test_incident_is_resolved_and_a_second_one_is_reported(world, sid):
+    """Regression: the first alert used to stay active for 30 minutes and hide
+    every later failure of the same endpoint."""
+    bad = {"/api/orders": (500.0, 0.3, 503, 10)}
+    await world.run(80, {"/api/orders": HEALTHY})
+    first = await world.run(20, bad)
+    for a in first:
+        await db.insert_anomaly(sid, a)
+    assert {a["anomaly_type"] for a in first} == {"latency_spike", "error_surge"}
+    assert world.resolved == []
+
+    await world.run(90, {"/api/orders": HEALTHY})
+    assert [r["endpoint"] for r in world.resolved] == ["/api/orders"]
+    assert len(world.resolved[0]["ids"]) == 2 and world.resolved[0]["lasted_seconds"] >= 20
+    assert all(a["resolved_at"] for a in await db.get_recent_anomalies(sid))
+
+    assert await world.run(20, bad)
 
 
 @pytest.mark.asyncio
-async def test_pure_latency_shift_now_detected_on_first_tick(sid):
-    """Before the baseline-pollution fix, this exact scenario (realistic
-    Gaussian noise, zero errors, seed=42) never fired across 15 full ticks —
-    that's what originally justified adding errors to the sustained-
-    degradation test above, to exercise the reliable error_surge path
-    instead. With the fix, the same pure latency shift fires immediately."""
-    import random
-    random.seed(42)
-    for _ in range(3):
-        healthy = [
-            {"endpoint": "/api/checkout", "latency_ms": max(8, random.gauss(72, 18)), "status_code": 200}
-            for _ in range(30)
-        ]
-        await process_log_batch(sid, healthy)
-
-    spike = [
-        {"endpoint": "/api/checkout", "latency_ms": max(8, random.gauss(850, 220)), "status_code": 200}
-        for _ in range(30)
-    ]
-    anomalies = await process_log_batch(sid, spike)
-    assert any(a["anomaly_type"] == "latency_spike" for a in anomalies)
+async def test_a_service_already_failing_at_startup_is_reported(world):
+    found = await world.run(3, {"/api/orders": (40.0, 0.7, 503, 10)})
+    assert [a["anomaly_type"] for a in found] == ["error_surge"]
+    assert "fixed 15% limit" in found[0]["description"]
 
 
 @pytest.mark.asyncio
-async def test_sessions_do_not_see_each_others_detector_state(sid):
-    other_sid = sid + "-other"
-    await process_log_batch(sid, [
-        {"endpoint": "/api/cart", "latency_ms": 900.0, "status_code": 200} for _ in range(40)
-    ])
-    snapshot_a = await get_health_snapshot(sid)
-    snapshot_b = await get_health_snapshot(other_sid)
-    assert "/api/cart" in snapshot_a
-    assert snapshot_b == {}  # a never-touched session sees nothing from sid
-
-
-# ---------------------------------------------------------------------------
-# Error-rate evidence: one-proportion z-test, not a z-score of status codes.
-# An earlier version z-scored the raw HTTP status-code numbers (200 vs 500),
-# which is statistically meaningless and printed figures like "102 robust-
-# sigma" in the incident UI. These tests pin the corrected behavior against
-# values computed by hand.
-# ---------------------------------------------------------------------------
-
-def test_proportion_z_matches_the_hand_computed_value():
-    # p0 = 0.005, n = 30  ->  se = sqrt(0.005 * 0.995 / 30)
-    expected = (0.15 - 0.005) / math.sqrt(0.005 * 0.995 / 30)
-    assert _proportion_z(0.15, 0.005, 30) == pytest.approx(expected)
-    assert expected == pytest.approx(11.26, abs=0.01)  # sanity: a sane number, not 102
-
-
-def test_proportion_z_is_zero_when_nothing_changed():
-    assert _proportion_z(0.02, 0.02, 40) == pytest.approx(0.0)
-
-
-def test_proportion_z_floors_a_zero_baseline():
-    # A perfectly clean history must not make the standard error zero
-    # (division by zero) or the score infinite.
-    assert _proportion_z(0.2, 0.0, 30) == pytest.approx(_proportion_z(0.2, ERROR_BASELINE_FLOOR, 30))
-    assert math.isfinite(_proportion_z(0.2, 0.0, 30))
-
-
-def test_proportion_z_refuses_to_score_a_tiny_batch():
-    assert _proportion_z(1.0, 0.0, MIN_BATCH_FOR_ERROR_Z - 1) == 0.0
-
-
-def test_rate_percentile_ranks_against_own_history_and_degrades_honestly():
-    history = [0.0, 0.01, 0.0, 0.02, 0.0, 0.01, 0.0, 0.0, 0.03, 0.0]
-    assert _rate_percentile(0.2, history) == 1.0
-    assert _rate_percentile(0.0, history) == 0.0
-    assert _rate_percentile(0.2, history[:5]) == 0.0  # < 10 prior points: no claim
-
-
-def _chain(err_rate, err_z, err_batch_n):
-    return _build_evidence_chain(
-        "/api/checkout", avg_latency=70.0, err_rate=err_rate, lat_z=0.2, err_z=err_z,
-        lat_confidence=0.1, err_confidence=0.95, mv_score=0.0, mv_confidence=0.0,
-        baseline_err_rate=0.004, err_batch_n=err_batch_n,
-    )
-
-
-def test_evidence_chain_reports_standard_errors_for_a_large_batch():
-    chain = _chain(err_rate=0.18, err_z=9.4, err_batch_n=30)
-    step = next(c for c in chain if c["component"] == "Error rate")
-    assert "standard errors" in step["signal"] and "robust" not in step["signal"]
-    assert "0.4% baseline" in step["signal"]
-
-
-def test_evidence_chain_makes_no_sigma_claim_for_a_tiny_batch_but_still_explains_the_alert():
-    # Windowed rate crossed the 15% threshold, but this one tick only had 3
-    # requests. The error step must still appear (the alert fired on it) -
-    # just without a sigma value the data can't support.
-    chain = _chain(err_rate=0.30, err_z=0.0, err_batch_n=3)
-    step = next(c for c in chain if c["component"] == "Error rate")
-    assert "standard errors" not in step["signal"] and "σ" not in step["signal"]
-    assert [c["step"] for c in chain] == list(range(1, len(chain) + 1))  # contiguous numbering
+async def test_a_login_route_that_answers_401_a_lot_is_healthy(world, sid):
+    assert await world.run(150, {"/api/login": (40.0, 0.3, 401, 10)}) == []
+    assert (await get_health_snapshot(sid))["/api/login"]["status"] == "healthy"
 
 
 @pytest.mark.asyncio
-async def test_a_real_error_surge_explains_itself_with_baseline_and_no_status_code_sigma(sid):
-    for _ in range(3):
-        await process_log_batch(sid, [
-            {"endpoint": "/api/orders", "latency_ms": 70.0 + (i % 5), "status_code": 200} for i in range(30)
-        ])
-    detected = None
-    for _ in range(4):
-        anomalies = await process_log_batch(sid, [
-            {"endpoint": "/api/orders", "latency_ms": 72.0, "status_code": 503 if i < 9 else 200} for i in range(30)
-        ])
-        detected = next((a for a in anomalies if a["anomaly_type"] == "error_surge"), None)
-        if detected:
-            break
-    assert detected is not None
-    error_step = next(c for c in detected["root_cause_chain"] if c["component"] == "Error rate")
-    assert "baseline" in error_step["signal"]
-    assert "robust" not in error_step["signal"]
+async def test_health_is_relative_to_each_endpoints_own_normal(world, sid):
+    slow_but_normal, fast = (900.0, 0.0, 500, 10), (10.0, 0.0, 500, 10)
+    await world.run(5, {"/api/export": slow_but_normal, "/api/ping": fast})
+    early = await get_health_snapshot(sid)
+    assert early["/api/export"]["learning"] and early["/api/export"]["status"] == "critical"   # fixed limits for now
+
+    await world.run(80, {"/api/export": slow_but_normal, "/api/ping": fast})
+    known = await get_health_snapshot(sid)
+    assert known["/api/export"]["status"] == "healthy" and known["/api/export"]["normal_p50_ms"] == pytest.approx(900, rel=0.1)
+
+    await world.run(15, {"/api/export": slow_but_normal, "/api/ping": (90.0, 0.0, 500, 10)})
+    now = await get_health_snapshot(sid)
+    assert now["/api/ping"]["status"] == "degraded" and now["/api/ping"]["incident_seconds"] > 0
+    assert now["/api/export"]["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_health_error_rate_and_isolation_between_sessions(world, sid):
+    logs = [{"endpoint": "/api/search", "latency_ms": 80.0, "status_code": 200 if i < 20 else 500} for i in range(25)]
+    await process_log_batch(sid, logs)
+    assert (await get_health_snapshot(sid))["/api/search"]["error_rate"] == pytest.approx(0.2)
+    assert await get_health_snapshot(sid + "-other") == {}
+
+
+def test_origin_is_the_largest_relative_change_not_the_slowest_endpoint():
+    def incident(p95, normal, errors=0.0):
+        return {"p95": p95, "baseline_p95": normal, "error_rate": errors, "baseline_error_rate": 0.0}
+    ranked = rank_origins({"/frontend": incident(2000, 400), "/db-api": incident(900, 30), "/cart": incident(300, 100)})
+    assert [ep for ep, _ in ranked] == ["/db-api", "/frontend", "/cart"]
+    ranked = rank_origins({"/slow": incident(200, 100), "/failing": incident(30, 30, errors=0.9)})
+    assert ranked[0][0] == "/failing"
+
+
+@pytest.mark.asyncio
+async def test_cascade_names_its_origin_and_ends(world, sid):
+    ok = {"/api/db": (10.0, 0.0, 500, 10), "/api/front": (150.0, 0.0, 500, 10), "/api/other": HEALTHY}
+    await world.run(80, ok)
+    found = await world.run(20, {**ok, "/api/db": (500.0, 0.0, 500, 10), "/api/front": (650.0, 0.0, 500, 10)}, scan_every=5)
+    cascades = [a for a in found if a["anomaly_type"] == "cascade_failure"]
+    assert len(cascades) == 1
+    assert cascades[0]["origin"] == "/api/db" and set(cascades[0]["affected_endpoints"]) == {"/api/db", "/api/front"}
+    await world.run(60, ok, scan_every=5)
+    assert any(m["type"] == "resolved" and m["data"]["endpoint"] == "multiple" for m in world.messages)
+
+
+@pytest.mark.asyncio
+async def test_traffic_that_stops_is_reported(world, sid, monkeypatch):
+    """No request means no latency and no error, so only this layer can see it."""
+    async def collect(message):
+        world.messages.append(message)
+    seconds, _ = anomaly_detector.bucket_plan(sid)
+
+    async def bucket(requests):
+        if requests:
+            await state.push_batch(sid, world.now, {"/api/orders": [(40.0, 200)] * requests, "/api/x": [(40.0, 200)]},
+                                   {"/api/orders": [40.0, 0.0, 1.0], "/api/x": [40.0, 0.0, 1.0]}, int(world.now // seconds))
+        world.now += seconds
+        return await run_anomaly_scan(sid, collect)
+
+    for i in range(80):
+        assert await bucket(100 + i % 7) == []
+    found = await bucket(0) + await bucket(0)
+    assert [(a["anomaly_type"], a["endpoint"], a["severity"]) for a in found] == [("traffic_drop", "/api/orders", "critical")]
+    for i in range(20):
+        await bucket(100 + i % 7)
+    assert any(m["type"] == "resolved" and m["data"]["endpoint"] == "/api/orders" for m in world.messages)
+
+
+def test_the_simulators_bucket_plan_matches_its_day():
+    seconds, per_day = anomaly_detector.bucket_plan("some-demo-session")
+    assert seconds * per_day == log_generator.SIM_DAY_SECONDS
+    assert anomaly_detector.bucket_plan("live-x") == (60, 1440)

@@ -240,6 +240,16 @@ function EndpointRow({ endpoint, stats, index, latencyHistory }) {
               {stats.status}
             </span>
 
+            {stats.learning && (
+              <span title="Sentinel is still learning what is normal for this endpoint. Until then only fixed limits apply." style={{
+                fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.5px',
+                color: '#a78bfa', background: 'rgba(167,139,250,0.1)', border: '1px solid rgba(167,139,250,0.25)',
+                padding: '2px 9px', borderRadius: 20,
+              }}>
+                Learning normal
+              </span>
+            )}
+
             {isAlert && (
               <div style={{
                 width: 6, height: 6, borderRadius: '50%', background: ss.dot,
@@ -266,6 +276,22 @@ function EndpointRow({ endpoint, stats, index, latencyHistory }) {
               }}>
                 SLA BREACHED +{Math.round(stats.avg_latency_ms - info.sla)}ms
               </span>
+            )}
+            {stats.normal_p95_ms != null && (
+              <>
+                <span style={{ color: 'var(--text-15)' }}>·</span>
+                <span title="Learned from this endpoint's own recent traffic: the median and the 95th percentile">
+                  Normal <span style={{ fontWeight: 700, color: 'var(--text-75)' }}>{Math.round(stats.normal_p50_ms)}ms</span>, p95 {Math.round(stats.normal_p95_ms)}ms
+                </span>
+              </>
+            )}
+            {stats.incident_seconds != null && (
+              <>
+                <span style={{ color: 'var(--text-15)' }}>·</span>
+                <span style={{ color: ss.color, fontWeight: 600 }}>
+                  Unusual for {stats.incident_seconds < 60 ? `${stats.incident_seconds}s` : `${Math.round(stats.incident_seconds / 60)}m`}
+                </span>
+              </>
             )}
           </div>
 
