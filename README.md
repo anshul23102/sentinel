@@ -6,7 +6,7 @@
 **Detects silent API failures, latency spikes, and cascading outages, then explains what broke and why.**
 
 [![CI](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![React](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
 [![Groq](https://img.shields.io/badge/Groq-GPT--OSS_120B-F55036?style=flat-square)](https://groq.com)
@@ -204,7 +204,7 @@ Rules, all enforced server side:
 
 | Layer | Technology |
 |---|---|
-| **Backend** | Python 3.11, FastAPI, asyncpg, redis-py (asyncio), WebSockets, Server-Sent Events |
+| **Backend** | Python 3.13, FastAPI, asyncpg, redis-py (asyncio), WebSockets, Server-Sent Events |
 | **AI** | Groq Cloud, GPT-OSS 120B, async client |
 | **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt) |
 | **Frontend** | React 18, Vite, Recharts, Canvas API |
@@ -216,7 +216,7 @@ Rules, all enforced server side:
 ## Quick Start
 
 ### Prerequisites
-- Python 3.11
+- Python 3.13
 - Node.js 18 or newer
 - PostgreSQL and Redis running locally (`brew install postgresql@16 redis`, then `brew services start postgresql@16 redis`)
 - Optional: a free Groq API key from [console.groq.com](https://console.groq.com) for AI analysis

@@ -14,7 +14,7 @@ Thank you for your interest in contributing to Sentinel. This project is part of
 ## Local Setup
 
 ### Prerequisites
-- Python 3.11+
+- Python 3.13
 - Node.js 18+
 - Free Groq API key at [console.groq.com](https://console.groq.com)
 
