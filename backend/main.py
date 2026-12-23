@@ -6,9 +6,10 @@ import os
 import re
 import time
 import uuid
+import zlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, Request, WebSocket, WebSocketDisconnect, HTTPException
@@ -20,10 +21,14 @@ load_dotenv()
 
 from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data  # noqa: E402
 from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS  # noqa: E402
-from anomaly_detector import process_log_batch, get_health_snapshot, run_anomaly_scan  # noqa: E402
+from anomaly_detector import process_log_batch, get_health_snapshot, restore_learned, run_anomaly_scan, save_learned  # noqa: E402
 from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_report  # noqa: E402
 from ratelimit import rate_limit, require_api_key  # noqa: E402
 from task_supervisor import TaskSupervisor, SupervisorConfig  # noqa: E402
+import blind_spots  # noqa: E402
+import coverage  # noqa: E402
+import notify  # noqa: E402
+import otlp  # noqa: E402
 import session_manager  # noqa: E402
 from session_manager import is_live_session  # noqa: E402
 import state  # noqa: E402
@@ -54,8 +59,8 @@ class ConnectionManager:
     def __init__(self):
         self.active: dict[str, list[WebSocket]] = {}
 
-    async def connect(self, sid: str, ws: WebSocket):
-        await ws.accept()
+    async def connect(self, sid: str, ws: WebSocket, subprotocol: str | None = None):
+        await ws.accept(subprotocol=subprotocol)
         self.active.setdefault(sid, []).append(ws)
 
     def disconnect(self, sid: str, ws: WebSocket):
@@ -129,7 +134,9 @@ _SID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # their existing session is never rate-limited by it.
 _new_session_rate_limit = rate_limit("new_session", limit=10, window_seconds=60)
 
-async def get_session_id(request: Request, x_session_id: Optional[str] = Header(None)) -> str:
+_wrong_key_limit = rate_limit("wrong_key", limit=20, window_seconds=60)
+
+async def get_session_id(request: Request, x_session_id: Optional[str] = Header(None), x_session_key: Optional[str] = Header(None)) -> str:
     """Every REST call and WebSocket connection resolves to a session id.
     The frontend generates one UUID per browser and sends it on every
     request; a caller with no header (curl, a fresh test) gets a fresh
@@ -137,6 +144,9 @@ async def get_session_id(request: Request, x_session_id: Optional[str] = Header(
     sid = x_session_id or str(uuid.uuid4())
     if not _SID_PATTERN.match(sid):
         raise HTTPException(400, "Invalid session id")
+    if not session_manager.key_accepted(sid, x_session_key):
+        await _wrong_key_limit(request)
+        raise HTTPException(401, "This session is private: send its key in the X-Session-Key header")
     if not session_manager.session_exists(sid):
         await _new_session_rate_limit(request)
     try:
@@ -168,12 +178,14 @@ async def _detect_and_publish(sid: str, logs: list[dict]) -> list[dict]:
     new_anomalies = await process_log_batch(sid, logs, resolved)
     for ended in resolved:
         await manager.broadcast(sid, {"type": "resolved", "data": ended})
+    notify.resolved(sid, resolved)
     for anomaly in new_anomalies:
         # Insert FIRST so anomaly has an ID before AI analysis references it
         anomaly_id     = await insert_anomaly(sid, anomaly)
         anomaly["id"]  = anomaly_id
         await manager.broadcast(sid, {"type": "anomaly", "data": anomaly})
         _start_ai_analysis(sid, anomaly)
+    notify.alerts(sid, new_anomalies)
     return new_anomalies
 
 _ai_tasks: set[asyncio.Task] = set()   # asyncio only keeps weak references to tasks
@@ -218,17 +230,44 @@ async def periodic_scan(sid: str):
         if not await state.hold_lease(sid, "periodic_scan"):
             _last_monitoring_cycle[sid] = time.time()
             continue
-        for anomaly in await run_anomaly_scan(sid, lambda m: manager.broadcast(sid, m)):
+        ended: list[dict] = []
+
+        async def publish(message: dict):
+            if message["type"] == "resolved":
+                ended.append(message["data"])
+            await manager.broadcast(sid, message)
+
+        found = await run_anomaly_scan(sid, publish, await state.watching_since(sid))
+        for anomaly in found:
             _start_ai_analysis(sid, anomaly)
+        notify.alerts(sid, found)
+        notify.resolved(sid, ended)
         health = await get_health_snapshot(sid)
         await manager.broadcast(sid, {"type": "health", "data": health})
         _last_monitoring_cycle[sid] = time.time()
+        if session_manager.is_registered(sid) or session_manager.in_use(sid):
+            await _refresh_coverage(sid)
+        if tick % 12 == 0 and session_manager.is_registered(sid):
+            await save_learned(sid)
         # Prune old rows every 60s to keep the DB lean: logs (15 min) and
         # the anomalies table (24h), which otherwise grows unbounded for
         # any session that stays alive longer than the reaper's idle timeout.
         if tick % 12 == 0:
             await prune_old_logs(sid, minutes=15)
-            await prune_old_anomalies(sid, minutes=1440)
+            # A company needs last month's incidents; a demo visitor does not.
+            await prune_old_anomalies(sid, minutes=43200 if session_manager.is_registered(sid) else 1440)
+
+async def _refresh_coverage(sid: str):
+    """Re-examine one endpoint for blind spots. Never allowed to stop monitoring."""
+    try:
+        lost = await coverage.refresh(sid)
+        await manager.broadcast(sid, {"type": "coverage", "data": await coverage.overview(sid)})
+        # Extra caution after an alert wears off by itself, and once a day per
+        # endpoint is enough for the rest: quiet nights come round every night.
+        if lost and lost["why"]["cause"] != "recent_alerts" and await state.claim(sid, f"blind:{lost['endpoint']}", ttl=86400):
+            notify.send(sid, "coverage", [coverage.describe_gaps(lost)], [lost])
+    except Exception as exc:
+        print(f"[coverage] {sid}: {type(exc).__name__}: {exc}", flush=True)
 
 async def _cleanup_session(sid: str):
     print(f"[session] reaping idle session {sid}", flush=True)
@@ -248,12 +287,19 @@ async def lifespan(app: FastAPI):
     reaper = asyncio.create_task(session_manager.reaper_loop(_cleanup_session))
     supervisor.register("relay_events", relay_events)
     await supervisor.start_task("relay_events")
+    # Registered services are watched from the first second, not from the first
+    # request: if they went down while Sentinel was down, no request may come.
+    for sid in session_manager.LIVE_KEYS:
+        restored = await restore_learned(sid)
+        await _ensure_session(sid)
+        print(f"[session] watching {sid}" + (f", {restored} endpoints restored" if restored else ""), flush=True)
     try:
         yield
     finally:
         reaper.cancel()
         await supervisor.stop_task("relay_events")
         await supervisor.shutdown()
+        coverage.shutdown()
 
 app = FastAPI(title="Sentinel — API Intelligence Platform", lifespan=lifespan)
 
@@ -335,6 +381,27 @@ async def timeseries(minutes: int = 10, sid: str = Depends(get_session_id)):
 async def get_scenario(sid: str = Depends(get_session_id)):
     return {"current": await get_current_scenario(sid), "available": list(SCENARIOS.keys())}
 
+@app.get("/api/coverage", dependencies=[Depends(rate_limit("coverage", limit=60, window_seconds=60))])
+async def get_coverage(sid: str = Depends(get_session_id)):
+    """What would be missed right now, per endpoint."""
+    return await coverage.overview(sid)
+
+class RehearseRequest(BaseModel):
+    endpoint: str = Field(..., max_length=200)
+    fault: Literal["slowdown", "hanging", "errors", "silence"]
+    size: float
+
+@app.post("/api/rehearse", dependencies=[Depends(rate_limit("rehearse", limit=30, window_seconds=60)), Depends(require_api_key)])
+async def rehearse(req: RehearseRequest, sid: str = Depends(get_session_id)):
+    """If this failure happened now, would we know? Runs on a private copy of
+    the detector: nothing is sent to the service and no alert is raised."""
+    sizes = blind_spots.SIZES[req.fault]
+    if not sizes[0] <= req.size <= sizes[-1]:
+        raise HTTPException(422, f"size for {req.fault} must be between {sizes[0]} and {sizes[-1]}")
+    if req.endpoint not in await state.get_known_endpoints(sid):
+        raise HTTPException(404, "Sentinel has not seen this endpoint")
+    return await coverage.what_if(sid, req.endpoint, req.fault, req.size)
+
 class ScenarioRequest(BaseModel):
     scenario: str
     intensity: float = 1.0
@@ -374,7 +441,8 @@ async def chat_stream_endpoint(req: ChatRequest, sid: str = Depends(get_session_
                 # SSE format: data: <text>\n\n
                 yield f"data: {json.dumps({'token': chunk})}\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            print(f"[AI] stream failed: {type(e).__name__}: {e}", flush=True)
+            yield f"data: {json.dumps({'error': 'something went wrong, please try again'})}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -469,7 +537,16 @@ async def _read_capped_body(request: Request, limit: int) -> bytes:
             raise HTTPException(413, f"Request body too large (max {limit} bytes)")
     return bytes(body)
 
-@app.post("/api/ingest", dependencies=[Depends(rate_limit("ingest", limit=60, window_seconds=60)), Depends(require_api_key)])
+async def _store_and_detect(sid: str, entries: list[dict], source: str) -> list[dict]:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    rows = [{**entry, "timestamp": now, "user_id": None, "metadata": {"source": source}} for entry in entries]
+    await bulk_insert_logs(sid, rows)
+    new_anomalies = await _detect_and_publish(sid, rows)
+    shown = ("timestamp", "endpoint", "method", "status_code", "latency_ms", "error_message")
+    await manager.broadcast(sid, {"type": "logs", "data": [{k: row[k] for k in shown} for row in rows[:500]]})
+    return new_anomalies
+
+@app.post("/api/ingest", dependencies=[Depends(rate_limit("ingest", limit=60, window_seconds=60, trust_registered=True)), Depends(require_api_key)])
 async def ingest_logs(request: Request, sid: str = Depends(get_session_id)):
     """Accept a batch of real request logs for this session and run them
     through the detector. Timestamps are always stamped server-side: letting
@@ -488,28 +565,9 @@ async def ingest_logs(request: Request, sid: str = Depends(get_session_id)):
     if len(known | endpoints_in_batch) > MAX_ENDPOINTS_PER_SESSION:
         raise HTTPException(422, f"This session already tracks {len(known)} endpoints; the limit is {MAX_ENDPOINTS_PER_SESSION}. Send route templates, not raw URLs.")
 
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    rows = [{
-        "timestamp":     now,
-        "endpoint":      entry.endpoint,
-        "method":        entry.method,
-        "status_code":   entry.status_code,
-        "latency_ms":    entry.latency_ms,
-        "error_message": entry.error_message,
-        "service":       entry.service,
-        "user_id":       None,
-        "metadata":      {"source": "ingest"},
-    } for entry in payload.logs]
-
-    await bulk_insert_logs(sid, rows)
-    new_anomalies = await _detect_and_publish(sid, rows)
-    await manager.broadcast(sid, {"type": "logs", "data": [{
-        "timestamp": row["timestamp"], "endpoint": row["endpoint"], "method": row["method"],
-        "status_code": row["status_code"], "latency_ms": row["latency_ms"],
-        "error_message": row["error_message"],
-    } for row in rows]})
+    new_anomalies = await _store_and_detect(sid, [entry.model_dump() for entry in payload.logs], "ingest")
     return {
-        "accepted": len(rows),
+        "accepted": len(payload.logs),
         "session_id": sid,
         "anomalies": [
             {"id": a.get("id"), "type": a["anomaly_type"], "severity": a["severity"], "endpoint": a["endpoint"]}
@@ -517,12 +575,62 @@ async def ingest_logs(request: Request, sid: str = Depends(get_session_id)):
         ],
     }
 
+MAX_OTLP_BODY_BYTES = 4 * 1024 * 1024
+MAX_OTLP_SPANS      = 5000
+
+@app.post("/v1/traces", dependencies=[Depends(rate_limit("ingest", limit=60, window_seconds=60, trust_registered=True)), Depends(require_api_key)])
+async def ingest_traces(request: Request, sid: str = Depends(get_session_id)):
+    """OpenTelemetry traces (OTLP/HTTP with JSON encoding), at the standard path,
+    so an existing collector only needs one more exporter. A collector does not
+    resend part of a batch, so spans that cannot be used are counted in the
+    reply instead of failing the ones that can."""
+    if not is_live_session(sid):
+        raise HTTPException(409, "Send traces to a session whose id starts with live-")
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        raise HTTPException(415, "Only the JSON encoding is supported: set `encoding: json` on the otlphttp exporter")
+    encoding = request.headers.get("content-encoding", "identity")
+    if encoding not in ("identity", "gzip"):
+        raise HTTPException(415, "Use gzip or no compression")
+    raw = await _read_capped_body(request, MAX_OTLP_BODY_BYTES)
+    try:
+        if encoding == "gzip":
+            # Stop at the limit while unpacking: a tiny body can expand to gigabytes.
+            unpacker = zlib.decompressobj(wbits=31)
+            raw = unpacker.decompress(raw, MAX_OTLP_BODY_BYTES + 1)
+            if len(raw) > MAX_OTLP_BODY_BYTES:
+                raise HTTPException(413, f"Unpacked body too large (max {MAX_OTLP_BODY_BYTES} bytes)")
+        payload = json.loads(raw)
+    except (ValueError, RecursionError, zlib.error):
+        raise HTTPException(400, "The body is not valid JSON")
+    records, rejected = otlp.read_traces(payload)
+    rejected += max(0, len(records) - MAX_OTLP_SPANS)
+    records = records[:MAX_OTLP_SPANS]
+    allowed = set(await state.get_known_endpoints(sid))
+    for record in records:
+        if len(allowed) < MAX_ENDPOINTS_PER_SESSION:
+            allowed.add(record["endpoint"])
+    usable = [r for r in records if r["endpoint"] in allowed]
+    rejected += len(records) - len(usable)
+    if usable:
+        await _store_and_detect(sid, usable, "otlp")
+    if not rejected:
+        return {}
+    return {"partialSuccess": {"rejectedSpans": str(rejected), "errorMessage":
+            f"Server spans need http.route, a status code and a duration, and a session tracks at most {MAX_ENDPOINTS_PER_SESSION} routes"}}
+
 # WebSocket
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
     sid = session or str(uuid.uuid4())
     if not _SID_PATTERN.match(sid):
         await ws.close(code=1008)  # policy violation
+        return
+    # Browsers cannot set headers on a WebSocket, and a key in the address would
+    # end up in access logs, so it travels as a second subprotocol.
+    offered = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",")]
+    key = next((p[4:] for p in offered if p.startswith("key.")), None)
+    if not session_manager.key_accepted(sid, key):
+        await ws.close(code=4401)
         return
     try:
         # rate_limit()'s dependency only reads .headers / .client — a
@@ -538,7 +646,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         await ws.close(code=1013)  # try again later
         return
     session_manager.connection_opened(sid)
-    await manager.connect(sid, ws)
+    await manager.connect(sid, ws, "sentinel" if "sentinel" in offered else None)
     try:
         # Push current state immediately on connect — a client that disconnects
         # mid-handshake can throw here too, so this must be inside the same
@@ -548,6 +656,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         recent_anomalies = await get_recent_anomalies(sid, 10)
         await ws.send_json({"type": "session",          "data": {"session_id": sid}})
         await ws.send_json({"type": "health",          "data": health})
+        await ws.send_json({"type": "coverage",        "data": await coverage.overview(sid)})
         await ws.send_json({"type": "init_anomalies",  "data": recent_anomalies})
         await ws.send_json({"type": "scenario_change", "data": {"scenario": await get_current_scenario(sid)}})
         while True:

@@ -4,6 +4,8 @@ import time
 import uuid
 import redis.asyncio as redis
 
+from session_manager import is_registered
+
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
 WINDOW_MAXLEN  = 60     # tick count cap for the feature window (already one
@@ -15,6 +17,8 @@ SESSION_TTL    = 1800   # 30 min — every session key gets this TTL refreshed o
                         # ever has a bug. Defense in depth, not the primary
                         # cleanup mechanism.
 
+REGISTERED_TTL = 8 * 86400  # registered sessions must survive a quiet week
+
 LEASE_SECONDS = 10
 WORKER_ID = uuid.uuid4().hex
 
@@ -25,6 +29,9 @@ def get_client() -> redis.Redis:
     if _client is None:
         _client = redis.from_url(REDIS_URL, decode_responses=True)
     return _client
+
+def _ttl(sid: str) -> int:
+    return REGISTERED_TTL if is_registered(sid) else SESSION_TTL
 
 def _k(sid: str, *parts: str) -> str:
     return "sentinel:" + sid + ":" + ":".join(parts)
@@ -57,18 +64,18 @@ async def push_batch(sid: str, at: float, batches: dict[str, list[tuple[float, i
             for key, position in ((latency_key(sid, endpoint), 0), (error_key(sid, endpoint), 1)):
                 pipe.zadd(key, {f"{entry[position]}:{tag}{i}": at for i, entry in enumerate(entries)})
                 pipe.zremrangebyscore(key, 0, at - WINDOW_SECONDS)
-                pipe.expire(key, SESSION_TTL)
+                pipe.expire(key, _ttl(sid))
             feature_key = _k(sid, "win", "features", endpoint)
             pipe.rpush(feature_key, json.dumps(features[endpoint]))
             pipe.ltrim(feature_key, -WINDOW_MAXLEN, -1)
-            pipe.expire(feature_key, SESSION_TTL)
+            pipe.expire(feature_key, _ttl(sid))
             bucket_key = _k(sid, "bucket", str(bucket), endpoint)
             pipe.hincrbyfloat(bucket_key, "latency", sum(e[0] for e in entries))
             pipe.hincrby(bucket_key, "errors", sum(1 for e in entries if e[1] >= 400))
             pipe.hincrby(bucket_key, "requests", len(entries))
             pipe.expire(bucket_key, 600)
         pipe.sadd(_k(sid, "known_endpoints"), *batches)
-        pipe.expire(_k(sid, "known_endpoints"), SESSION_TTL)
+        pipe.expire(_k(sid, "known_endpoints"), _ttl(sid))
         await pipe.execute()
 
 async def get_windows(sid: str, endpoints: list[str]) -> dict[str, tuple[list[float], list[float]]]:
@@ -104,8 +111,24 @@ async def save_models(sid: str, kind: str, models: dict[str, dict]) -> None:
         return
     async with get_client().pipeline(transaction=True) as pipe:
         for endpoint, model in models.items():
-            pipe.set(_k(sid, "model", kind, endpoint), json.dumps(model, separators=(",", ":")), ex=SESSION_TTL)
+            pipe.set(_k(sid, "model", kind, endpoint), json.dumps(model, separators=(",", ":")), ex=_ttl(sid))
         await pipe.execute()
+
+async def restore_endpoints(sid: str, endpoints: list[str]) -> None:
+    async with get_client().pipeline(transaction=True) as pipe:
+        pipe.sadd(_k(sid, "known_endpoints"), *endpoints)
+        pipe.expire(_k(sid, "known_endpoints"), _ttl(sid))
+        await pipe.execute()
+
+async def watching_since(sid: str) -> float:
+    """When uninterrupted monitoring of this session began. A gap means no worker
+    was running, so whatever is missing from that time says nothing."""
+    key = _k(sid, "watching")
+    async with get_client().pipeline(transaction=True) as pipe:
+        pipe.set(key, now(), nx=True)
+        pipe.expire(key, 30)
+        pipe.get(key)
+        return float((await pipe.execute())[2])
 
 def session_lock(sid: str):
     """Detector state is read, updated and written back, so two batches of the
@@ -163,7 +186,7 @@ async def get_active_anomaly(sid: str, key: str) -> dict | None:
 
 async def set_active_anomaly(sid: str, key: str, value: dict) -> None:
     c = get_client()
-    await c.set(_k(sid, "active", key), json.dumps(value), ex=SESSION_TTL)
+    await c.set(_k(sid, "active", key), json.dumps(value), ex=_ttl(sid))
 
 async def clear_active_anomaly(sid: str, key: str) -> None:
     c = get_client()

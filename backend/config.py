@@ -101,3 +101,19 @@ ANOMALY_ERROR_RATE_CLEAR_THRESHOLD: float = _load_float(
     0.05,
     lambda v, n: _validate_clear_vs_detect(v, ANOMALY_ERROR_RATE_THRESHOLD, n, "ANOMALY_ERROR_RATE_THRESHOLD"),
 )
+
+# ---------------------------------------------------------------------------
+# Blind spots: the failures a team expects to hear about within five minutes.
+# An endpoint where one of these would go unnoticed is reported as blind.
+# ---------------------------------------------------------------------------
+
+
+def _validate_slowdown(value: float, name: str) -> float:
+    if value <= 1:
+        raise ValueError(f"{name} must be above 1 (got {value}): 2 means twice as slow.")
+    return value
+
+
+EXPECT_SLOWDOWN: float = _load_float("SENTINEL_EXPECT_SLOWDOWN", 3.0, _validate_slowdown)
+EXPECT_HANGING: float = _load_float("SENTINEL_EXPECT_HANGING", 0.2, _validate_rate)
+EXPECT_ERRORS: float = _load_float("SENTINEL_EXPECT_ERRORS", 0.1, _validate_rate)

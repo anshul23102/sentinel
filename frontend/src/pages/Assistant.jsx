@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import Markdown from '../components/Markdown'
-import { SESSION_ID } from '../hooks/useWebSocket'
+import { sessionHeaders } from '../hooks/useWebSocket'
 
 const API = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
 
@@ -75,7 +75,7 @@ export default function Assistant({ getIncidentReport, anomalies, demoMode, send
       abortRef.current = ctrl
       const res    = await fetch(`${API}/api/chat/stream`, {
         method:  'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Session-Id': SESSION_ID },
+        headers: sessionHeaders({ 'Content-Type': 'application/json' }),
         body:    JSON.stringify({ message: text, history: history.slice(0, -1) }),
         signal:  ctrl.signal,
       })

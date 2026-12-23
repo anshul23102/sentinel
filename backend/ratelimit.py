@@ -4,6 +4,7 @@ import time
 from fastapi import Request, HTTPException
 
 import state
+from session_manager import is_registered, key_accepted
 
 ADMIN_API_KEY   = os.environ.get("ADMIN_API_KEY", "")
 # Off by default so the public demo stays interactive for anonymous visitors
@@ -37,7 +38,11 @@ def _client_ip(request: Request) -> str:
             return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
-def rate_limit(bucket: str, limit: int, window_seconds: int):
+def _registered_session(request: Request) -> bool:
+    sid = request.headers.get("x-session-id", "")
+    return is_registered(sid) and key_accepted(sid, request.headers.get("x-session-key"))
+
+def rate_limit(bucket: str, limit: int, window_seconds: int, trust_registered: bool = False):
     """FastAPI dependency factory — fixed-window counter in Redis (atomic INCR,
     TTL via EXPIRE). Standard textbook rate-limiting pattern: O(1) per request,
     no extra memory beyond one counter per (client, window). A sliding-window
@@ -46,10 +51,12 @@ def rate_limit(bucket: str, limit: int, window_seconds: int):
 
     A request carrying the correct X-API-Key bypasses the limit entirely —
     that's the owner's key, so a live demo/interview session is never
-    self-throttled while anonymous visitors still get the guard.
+    self-throttled while anonymous visitors still get the guard. With
+    `trust_registered`, so does a registered session that presents its key: a
+    real service may need to report far more often than a visitor.
     """
     async def _dependency(request: Request):
-        if _api_key_matches(request):
+        if _api_key_matches(request) or (trust_registered and _registered_session(request)):
             return
         ip = _client_ip(request)
         window = int(time.time() // window_seconds)

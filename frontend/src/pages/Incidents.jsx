@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react'
 import Markdown from '../components/Markdown'
-import { SESSION_ID } from '../hooks/useWebSocket'
+import { sessionHeaders } from '../hooks/useWebSocket'
 import { ANOMALY_TYPES, anomalyType, isOpen } from '../anomalyTypes'
 
 const SEVERITY_STYLE = {
@@ -22,7 +22,7 @@ export default function Incidents({ anomalies, aiAnalyses }) {
     try {
       const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
       const res = await fetch(`${BACKEND}/api/incidents/export?format=${format}`, {
-        headers: { 'X-Session-Id': SESSION_ID },
+        headers: sessionHeaders(),
       })
       if (!res.ok) throw new Error('Export failed')
       const blob = await res.blob()

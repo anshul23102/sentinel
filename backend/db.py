@@ -86,6 +86,18 @@ async def _create_schema(conn) -> None:
             PRIMARY KEY (session_id, endpoint, bucket_index)
         )
     """)
+    # What registered sessions have learned, so that a restart or a lost Redis
+    # does not mean starting from nothing.
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS learned_models (
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            model TEXT NOT NULL,
+            saved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (session_id, kind, endpoint)
+        )
+    """)
     # Migration for pre-existing installs: add session_id to tables that
     # predate multi-tenancy, backfilling old rows into one 'legacy' bucket.
     for table in ("logs", "anomalies", "incidents"):
@@ -261,6 +273,18 @@ async def get_traffic_history(session_id: str, endpoint: str, limit: int) -> lis
         """, session_id, endpoint, limit)
         return [(r["bucket_index"], r["req_count"]) for r in reversed(rows)]
 
+async def save_learned_models(session_id: str, kind: str, models: dict[str, dict]):
+    async with _pool.acquire() as conn:
+        await conn.executemany("""
+            INSERT INTO learned_models (session_id, kind, endpoint, model) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (session_id, kind, endpoint) DO UPDATE SET model = $4, saved_at = now()
+        """, [(session_id, kind, ep, json.dumps(model, separators=(",", ":"))) for ep, model in models.items()])
+
+async def load_learned_models(session_id: str, kind: str) -> dict[str, dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT endpoint, model FROM learned_models WHERE session_id = $1 AND kind = $2", session_id, kind)
+        return {r["endpoint"]: json.loads(r["model"]) for r in rows}
+
 async def prune_old_buckets(session_id: str, before_index: int):
     async with _pool.acquire() as conn:
         await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1 AND bucket_index < $2", session_id, before_index)
@@ -273,3 +297,4 @@ async def delete_session_data(session_id: str):
         await conn.execute("DELETE FROM logs WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM anomalies WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1", session_id)
+        await conn.execute("DELETE FROM learned_models WHERE session_id = $1", session_id)

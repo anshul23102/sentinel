@@ -4,6 +4,7 @@ import Sidebar from './components/Sidebar'
 import Overview from './pages/Overview'
 import Endpoints from './pages/Endpoints'
 import Incidents from './pages/Incidents'
+import BlindSpots from './pages/BlindSpots'
 import Assistant from './pages/Assistant'
 import WelcomeModal from './components/WelcomeModal'
 import SparkField from './components/SparkField'
@@ -102,9 +103,9 @@ export default function App() {
     return () => window.removeEventListener('mousemove', move)
   }, [])
 
-  // Keyboard shortcuts: 1-4 for pages, Escape to close welcome
+  // Keyboard shortcuts: 1-5 for pages, Escape to close welcome
   useEffect(() => {
-    const PAGE_KEYS = { '1': 'overview', '2': 'endpoints', '3': 'incidents', '4': 'assistant' }
+    const PAGE_KEYS = { '1': 'overview', '2': 'endpoints', '3': 'blindspots', '4': 'incidents', '5': 'assistant' }
     const onKey = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
       if (PAGE_KEYS[e.key]) { setPage(PAGE_KEYS[e.key]); return }
@@ -114,7 +115,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const pages = { overview: Overview, endpoints: Endpoints, incidents: Incidents, assistant: Assistant }
+  const pages = { overview: Overview, endpoints: Endpoints, blindspots: BlindSpots, incidents: Incidents, assistant: Assistant }
   const Page = pages[page]
 
   return (
@@ -164,7 +165,7 @@ export default function App() {
         backgroundSize: '52px 52px',
       }} />
 
-      <Sidebar page={page} setPage={setPage} anomalyCount={ws.anomalies.filter(isOpen).length} connected={ws.connected} demoMode={ws.demoMode} health={ws.health} />
+      <Sidebar page={page} setPage={setPage} anomalyCount={ws.anomalies.filter(isOpen).length} connected={ws.connected} demoMode={ws.demoMode} blindCount={ws.coverage?.totals?.blind ?? 0} endpointCount={Object.keys(ws.health).length} health={ws.health} />
 
       <AlertBanner health={ws.health} />
 

@@ -30,8 +30,10 @@ from config import (
 from db import (
     get_traffic_history,
     insert_anomaly,
+    load_learned_models,
     prune_old_buckets,
     resolve_anomalies,
+    save_learned_models,
     upsert_seasonal_buckets,
 )
 from log_generator import BUCKETS_PER_DAY, SIM_DAY_SECONDS
@@ -91,6 +93,29 @@ def _multivariate_anomaly(feature_window: list[list[float]]) -> tuple[float, flo
     forest = IsolationForest(n_estimators=64, contamination=0.15, random_state=42).fit(X)
     scores = -forest.decision_function(X)
     return float(scores[-1]), round(float((scores[:-1] < scores[-1]).mean()), 2)
+
+
+async def save_learned(sid: str) -> None:
+    """Copy what a registered session has learned from Redis to Postgres."""
+    endpoints = await state.get_known_endpoints(sid)
+    for kind in ("requests", "traffic"):
+        models = {ep: m for ep, m in (await state.load_models(sid, kind, endpoints)).items() if m}
+        if models:
+            await save_learned_models(sid, kind, models)
+
+
+async def restore_learned(sid: str) -> int:
+    """Put it back if Redis has lost it. Returns how many endpoints came back."""
+    if await state.get_known_endpoints(sid):
+        return 0
+    endpoints = set()
+    for kind in ("requests", "traffic"):
+        models = await load_learned_models(sid, kind)
+        await state.save_models(sid, kind, models)
+        endpoints |= models.keys()
+    if endpoints:
+        await state.restore_endpoints(sid, sorted(endpoints))
+    return len(endpoints)
 
 
 # per tick -------------------------------------------------------------------
@@ -276,10 +301,11 @@ def rank_origins(incidents: dict[str, dict]) -> list[tuple[str, float]]:
     return sorted(((ep, growth(i)) for ep, i in incidents.items()), key=lambda x: -x[1])
 
 
-async def run_anomaly_scan(sid: str, broadcast_fn) -> list[dict]:
+async def run_anomaly_scan(sid: str, broadcast_fn, watching_since: float = 0.0) -> list[dict]:
     """Checks that look across endpoints or over longer spans than one tick.
-    Stores and broadcasts what it finds, and returns the new anomalies."""
-    found = await _scan_traffic(sid, broadcast_fn)
+    Stores and broadcasts what it finds, and returns the new anomalies.
+    Traffic from before `watching_since` was not fully seen, so it is not judged."""
+    found = await _scan_traffic(sid, broadcast_fn, watching_since)
     detectors = await _load_detectors(sid)
     incidents = {ep: i for ep, d in detectors.items() if (i := d.incident())}
     cascade = await _cascade(sid, incidents, len(detectors), broadcast_fn)
@@ -342,13 +368,13 @@ def bucket_plan(sid: str) -> tuple[int, int]:
     return (60, 1440) if is_live_session(sid) else (SIM_DAY_SECONDS // BUCKETS_PER_DAY, BUCKETS_PER_DAY)
 
 
-async def _scan_traffic(sid: str, broadcast_fn) -> list[dict]:
+async def _scan_traffic(sid: str, broadcast_fn, watching_since: float = 0.0) -> list[dict]:
     """Once per closed time bucket: is each endpoint getting the traffic it
     usually gets at this time of day? Catches the failure no latency or error
     check can see, requests that never arrive."""
     seconds, per_day = bucket_plan(sid)
     bucket = int(state.now() // seconds) - 1
-    if not await state.claim(sid, f"bucket:{bucket}"):
+    if bucket * seconds < watching_since or not await state.claim(sid, f"bucket:{bucket}"):
         return []
     endpoints = await state.get_known_endpoints(sid)
     if not endpoints:
