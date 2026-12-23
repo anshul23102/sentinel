@@ -1,174 +1,101 @@
-import { useState } from 'react'
-import './BlindSpots.css'
+import { useEffect, useRef, useState } from 'react'
+import { FAULTS, reason } from '../lib/faults'
+import { duration, plural, shortName } from '../lib/format'
 
-const STATUS = {
-  blind:    { label: 'Blind spot', color: 'var(--blind)',   rgb: '251,191,36' },
-  covered:  { label: 'Covered',    color: 'var(--covered)', rgb: '52,211,153' },
-  alerting: { label: 'Alerting',   color: 'var(--alerting)', rgb: '248,113,113' },
-  learning: { label: 'Learning',   color: 'var(--text-50)', rgb: '148,163,184' },
+function answerFor(state, minutes) {
+  const { answer } = state
+  if (state.phase === 'failed') return { title: 'No answer.', note: state.message }
+  if (!answer) return null
+  if (answer.status === 'alerting') return { title: 'It is already in trouble.', note: 'There is an open incident on this endpoint, so there is nothing to rehearse.' }
+  if (answer.status === 'learning') return { title: 'Too early to say.', note: 'Sentinel has not seen enough traffic on this endpoint yet.' }
+  const hits = Math.round(answer.share * 10)
+  if (answer.caught) return { kind: 'yes', title: `Yes, in about ${duration(answer.seconds)}.`, note: `Noticed in ${hits} of 10 rehearsals.` }
+  if (answer.share > 0) return { kind: 'no', title: 'Not reliably.', note: `Noticed in only ${hits} of 10 rehearsals within ${minutes} minutes.` }
+  return { kind: 'no', title: 'No. Nobody would know.', note: `No alert within ${minutes} minutes, in any of 10 rehearsals.` }
 }
 
-const share = s => `${Math.round(s * 100)}%`
-const FAULTS = {
-  slowdown: { label: 'Slowdown',       ask: 'every response got slower',   size: s => `${s}x slower` },
-  hanging:  { label: 'Hanging',        ask: 'some requests started to hang', size: s => `${share(s)} hanging` },
-  errors:   { label: 'Errors',         ask: 'requests started to fail',    size: s => `${share(s)} failing` },
-  silence:  { label: 'Going silent',   ask: 'requests stopped arriving',   size: s => s >= 1 ? 'all traffic gone' : `${share(s)} missing` },
+function Beam({ row, fault, coverage, asked, onAsk }) {
+  const sizes = coverage.sizes[fault], found = row.smallest[fault]
+  const from = found ? sizes.indexOf(found.size) : sizes.length, want = sizes.indexOf(coverage.expected[fault])
+  const label = found ? FAULTS[fault].size(found.size) : 'Not at any size'
+  return (
+    <div className={`beam ${from > want ? 'missed' : ''}`}>
+      <span className="beam-name small">{FAULTS[fault].label}</span>
+      <strong>{label}</strong>
+      <div className="steps" aria-hidden="true">
+        {sizes.map((s, i) => (
+          <button key={s} tabIndex={-1} title={`Try ${FAULTS[fault].size(s)}`} onClick={() => onAsk(row.endpoint, fault, i)}
+                  className={`${i >= from ? 'on' : i >= want ? 'gap' : ''} ${asked === i ? 'asked' : ''}`} />
+        ))}
+        <i className="want" style={{ left: `${want / sizes.length * 100}%` }} />
+      </div>
+    </div>
+  )
 }
 
-function duration(seconds) {
-  return seconds < 90 ? `${Math.max(1, Math.round(seconds))} seconds` : `${(seconds / 60).toFixed(1).replace('.0', '')} minutes`
-}
-
-function reason(row) {
-  const why = row.why ?? {}
-  if (why.cause === 'low_traffic') {
-    const now = `It gets only about ${why.requests_per_minute} requests a minute, too few to tell a failure from bad luck.`
-    return why.needed_per_minute
-      ? `${now} At about ${why.needed_per_minute} a minute it would be covered: a scheduled test request can make up the difference.`
-      : `${now} A scheduled test request every few seconds is the usual fix.`
-  }
-  if (why.cause === 'recent_alerts') return 'It alerted recently, so for now it needs stronger evidence. This wears off by itself.'
-  return 'Its healthy traffic already goes up and down by enough to hide a change this size. This can improve as Sentinel sees more of it. If it stays, look for two kinds of request sharing this route.'
-}
-
-const card = { background: 'var(--bg-025)', border: '1px solid var(--text-06)', borderRadius: 14 }
-const small = { fontSize: 11, fontWeight: 600, color: 'var(--text-50)' }
-
-function Headline({ totals }) {
-  const judged = totals.blind + totals.covered
-  if (!judged) {
-    return totals.alerting
-      ? 'An incident is open, so there is nothing to rehearse.'
-      : 'Not known yet. Sentinel is still learning what normal looks like.'
-  }
-  if (!totals.blind) return `Yes, on all ${judged} endpoints checked.`
-  return `On ${totals.covered} of ${judged} endpoints, yes. ${totals.blind} ${totals.blind === 1 ? 'has a blind spot' : 'have blind spots'}.`
-}
-
-function WhatIf({ coverage, rehearse }) {
-  const names = coverage.endpoints.map(r => r.endpoint).sort()
-  const [chosen, setChosen] = useState(null)
+export default function BlindSpots({ coverage, rehearse, item }) {
+  const names = (coverage?.endpoints ?? []).map(r => r.endpoint).sort()
+  const [chosen, setChosen] = useState(item)
   const [fault, setFault] = useState('slowdown')
-  const [step, setStep] = useState(3)
+  const [step, setStep] = useState(5)
   const [state, setState] = useState({ phase: 'idle' })
+  const asker = useRef(null), turn = useRef(0)
+  useEffect(() => { if (item) setChosen(item) }, [item])
   const endpoint = names.includes(chosen) ? chosen : names[0]
-  const sizes = coverage.sizes[fault]
-  const size = sizes[Math.min(step, sizes.length - 1)]
-  const change = fn => value => { fn(value); setState({ phase: 'idle' }) }
 
-  async function run() {
-    setState({ phase: 'busy' })
+  if (!names.length) return (
+    <div className="page"><div className="headline"><h1>If something broke, would you know?</h1><p className="lede">Sentinel can answer once the first traffic arrives.</p></div></div>
+  )
+  const sizes = coverage.sizes[fault], at = Math.min(step, sizes.length - 1), minutes = coverage.within_seconds / 60
+  const change = fn => value => { turn.current++; fn(value); setState({ phase: 'idle' }) }
+  async function run(ep, f, i) {
+    const mine = ++turn.current
+    setChosen(ep); setFault(f); setStep(i); setState({ phase: 'busy' })
     try {
-      setState({ phase: 'done', answer: await rehearse(endpoint, fault, size) })
+      const answer = await rehearse(ep, f, coverage.sizes[f][i])
+      if (mine === turn.current) setState({ phase: 'done', answer })
     } catch (e) {
-      setState({ phase: 'failed', message: e.message })
+      if (mine === turn.current) setState({ phase: 'failed', message: e.message })
     }
   }
-
-  const { answer } = state
-  let verdict = null
-  if (state.phase === 'failed') verdict = { color: 'var(--text-70)', title: state.message }
-  else if (answer?.status === 'alerting') verdict = { color: 'var(--alerting)', title: 'This endpoint already has an open incident.' }
-  else if (answer?.status === 'learning') verdict = { color: 'var(--text-70)', title: 'Not enough traffic seen yet to answer this.' }
-  else if (answer?.caught) verdict = { color: 'var(--covered)', title: `Yes, in about ${duration(answer.seconds)}.`, note: `Caught in ${Math.round(answer.share * 10)} of 10 rehearsals.` }
-  else if (answer) verdict = answer.share > 0
-    ? { color: 'var(--blind)', title: 'Not reliably.', note: `Caught in only ${Math.round(answer.share * 10)} of 10 rehearsals within ${coverage.within_seconds / 60} minutes.` }
-    : { color: 'var(--blind)', title: 'No. This would go unnoticed.', note: `No alert within ${coverage.within_seconds / 60} minutes.` }
+  const fromTable = (ep, f, i) => { asker.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); run(ep, f, i) }
+  const verdict = answerFor(state, minutes)
+  const { totals } = coverage, judged = totals.blind + totals.covered
+  const shown = coverage.endpoints.filter(r => r.smallest), waiting = coverage.endpoints.filter(r => !r.smallest)
+  const faults = Object.keys(FAULTS).filter(f => shown.some(r => f in r.smallest))
 
   return (
-    <section style={{ ...card, padding: '22px 24px', marginBottom: 32 }}>
-      <h2 style={{ fontSize: 17, fontWeight: 700, marginBottom: 4 }}>Ask about a failure</h2>
-      <p style={{ fontSize: 13, color: 'var(--text-50)', marginBottom: 18, lineHeight: 1.6 }}>
-        Sentinel plays it out on a private copy of this endpoint's detector, using its own recent traffic. Your service is not touched and no alert is sent.
-      </p>
-      <div className="whatif">
-        <label>
-          <span style={small}>Endpoint</span>
-          <select value={endpoint} onChange={e => change(setChosen)(e.target.value)}>
-            {names.map(n => <option key={n}>{n}</option>)}
-          </select>
-        </label>
-        <label>
-          <span style={small}>If</span>
-          <select value={fault} onChange={e => change(setFault)(e.target.value)}>
-            {Object.entries(FAULTS).map(([k, f]) => <option key={k} value={k}>{f.ask}</option>)}
-          </select>
-        </label>
-        <label>
-          <span style={small}>How bad: <strong style={{ color: 'var(--app-text)' }}>{FAULTS[fault].size(size)}</strong></span>
-          <input type="range" min={0} max={sizes.length - 1} value={Math.min(step, sizes.length - 1)}
-                 aria-valuetext={FAULTS[fault].size(size)} onChange={e => change(setStep)(+e.target.value)} />
-        </label>
-        <button onClick={run} disabled={state.phase === 'busy'}>{state.phase === 'busy' ? 'Rehearsing...' : 'Would we know?'}</button>
-      </div>
-      <div aria-live="polite" style={{ minHeight: 44, marginTop: 18 }}>
-        {verdict && <>
-          <div style={{ fontSize: 18, fontWeight: 700, color: verdict.color }}>{verdict.title}</div>
-          {verdict.note && <div style={{ fontSize: 13, color: 'var(--text-50)', marginTop: 3 }}>{verdict.note}</div>}
-        </>}
-      </div>
-    </section>
-  )
-}
-
-function Row({ row, expected, within }) {
-  const st = STATUS[row.status]
-  return (
-    <article style={{ ...card, padding: '18px 22px', borderColor: row.status === 'blind' ? `rgba(${st.rgb},0.35)` : 'var(--text-06)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: 15, fontWeight: 700, fontFamily: 'monospace' }}>{row.endpoint}</span>
-        <span style={{ fontSize: 11, fontWeight: 700, color: st.color, background: `rgba(${st.rgb},0.12)`, borderRadius: 20, padding: '3px 10px' }}>{st.label}</span>
-        {row.requests_per_minute != null && (
-          <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-50)' }}>{row.requests_per_minute} requests a minute</span>
-        )}
-      </div>
-      {row.smallest && (
-        <div className="limits">
-          {Object.entries(row.smallest).map(([fault, found]) => {
-            const missed = row.gaps.includes(fault)
-            return (
-              <div key={fault}>
-                <div style={small}>{FAULTS[fault].label}</div>
-                <div style={{ fontSize: 15, fontWeight: 700, margin: '4px 0 2px', color: missed ? 'var(--blind)' : 'var(--app-text)' }}>
-                  {found ? FAULTS[fault].size(found.size) : 'Not caught at all'}
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-50)' }}>
-                  {missed ? `should catch ${FAULTS[fault].size(expected[fault])}` : `caught in ${duration(found.seconds)}`}
-                </div>
-              </div>
-            )
-          })}
+    <div className="page blind">
+      <section className="asker" ref={asker} aria-label="Ask about a failure">
+        <form className="display" onSubmit={e => { e.preventDefault(); run(endpoint, fault, at) }}>
+          If <select aria-label="Endpoint" value={endpoint} onChange={e => change(setChosen)(e.target.value)}>{names.map(n => <option key={n} value={n}>{shortName(n)}</option>)}</select>{' '}
+          <select aria-label="What goes wrong" value={fault} onChange={e => change(setFault)(e.target.value)}>{Object.entries(FAULTS).map(([k, f]) => <option key={k} value={k}>{f.ask}</option>)}</select>{' '}
+          <select aria-label="How bad" value={at} onChange={e => change(setStep)(+e.target.value)}>{sizes.map((s, i) => <option key={s} value={i}>{FAULTS[fault].by(s)}</option>)}</select>,{' '}
+          <button className="asker-go" disabled={state.phase === 'busy'}>would we know?</button>
+        </form>
+        <div className={`verdict ${verdict?.kind ?? ''}`} aria-live="polite">
+          {state.phase === 'busy' ? <p>Rehearsing it ten times on a private copy.</p>
+            : verdict ? <><p className="display">{verdict.title}</p><p>{verdict.note}</p></>
+            : <p>Sentinel plays the failure out on a private copy of its own detector, using this endpoint's recent traffic. Your service is not touched and no alert is sent.</p>}
         </div>
-      )}
-      {row.status === 'blind' && <p style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--text-70)', marginTop: 14 }}>{reason(row)}</p>}
-      {row.status === 'learning' && <p style={{ fontSize: 13, color: 'var(--text-50)', marginTop: 10 }}>Needs about a minute of traffic before it can be judged.</p>}
-      {row.status === 'alerting' && <p style={{ fontSize: 13, color: 'var(--text-50)', marginTop: 10 }}>An incident is open here. Checked again once it is over.</p>}
-      {row.status === 'covered' && <span className="sr-only">Everything your team expects to hear about would be caught within {within / 60} minutes.</span>}
-    </article>
-  )
-}
+      </section>
 
-export default function BlindSpots({ coverage, rehearse }) {
-  const ready = coverage?.endpoints?.length > 0
-  return (
-    <div className="blindspots" style={{ padding: '56px 60px', maxWidth: 980, width: '100%', boxSizing: 'border-box' }}>
-      <h1 style={{ fontSize: 34, fontWeight: 800, letterSpacing: '-1px', lineHeight: 1.15, marginBottom: 10 }}>
-        If something broke right now, would you know?
-      </h1>
-      <p style={{ fontSize: 19, fontWeight: 600, color: ready && coverage.totals.blind ? 'var(--blind)' : 'var(--text-70)', marginBottom: 10 }}>
-        {ready ? <Headline totals={coverage.totals} /> : 'Waiting for the first traffic.'}
-      </p>
-      <p style={{ fontSize: 14, color: 'var(--text-50)', lineHeight: 1.7, marginBottom: 34, maxWidth: '68ch' }}>
-        A quiet dashboard can mean that all is well, or that a problem is too small to see. Sentinel keeps testing itself to tell you which.
-        Each figure below is the smallest failure it would report within {(coverage?.within_seconds ?? 300) / 60} minutes.
-      </p>
-      {ready && <>
-        <WhatIf coverage={coverage} rehearse={rehearse} />
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {coverage.endpoints.map(row => <Row key={row.endpoint} row={row} expected={coverage.expected} within={coverage.within_seconds} />)}
+      <section>
+        <h2>{!judged ? 'Still learning what normal looks like' : totals.blind ? `${plural(totals.blind, 'endpoint')} with a blind spot` : `No blind spots in ${plural(judged, 'endpoint')}`}</h2>
+        <p className="soft">Each bar runs from a small failure on the left to a total one on the right. Where it is lit, Sentinel would notice within {minutes} minutes. The marker is what you expect to hear about. Select any step to try it.</p>
+        <div className="matrix" style={{ '--faults': faults.length }}>
+          {shown.map(row => (
+            <article key={row.endpoint} className={row.endpoint === item ? 'here' : ''}>
+              <header><h3>{shortName(row.endpoint)}</h3><p className="small soft">{row.requests_per_minute} requests a minute</p></header>
+              {faults.map(f => f in row.smallest
+                ? <Beam key={f} row={row} fault={f} coverage={coverage} asked={state.phase !== 'idle' && endpoint === row.endpoint && fault === f ? at : null} onAsk={fromTable} />
+                : <span key={f} className="beam small soft">{FAULTS[f].label}: needs more history</span>)}
+              {row.status === 'blind' && <p className="reason">{reason(row)}</p>}
+            </article>
+          ))}
         </div>
-      </>}
+        {waiting.length > 0 && <p className="soft">Not judged yet: {waiting.map(r => `${shortName(r.endpoint)} (${r.status === 'alerting' ? 'incident open' : 'learning'})`).join(', ')}.</p>}
+      </section>
     </div>
   )
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import {
   generateLogBatch, generateHealthSnapshot, generateAnomalies,
   generateAiAnalyses, generateTimeseriesPoint, generateInitialTimeseries,
-  generateInitialHealthHistory, setMockScenario, getMockScenario, generateCoverage, mockRehearsal,
+  generateInitialHealthHistory, setMockScenario, mockAnswer, generateCoverage, mockRehearsal,
 } from './mockData'
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
@@ -53,10 +53,26 @@ export const sessionHeaders = (extra = {}) => ({
   ...extra, 'X-Session-Id': SESSION_ID, ...(SESSION_KEY ? { 'X-Session-Key': SESSION_KEY } : {}),
 })
 
+/** Attach this browser to a service that sends its own traffic, or go back to
+ *  the practice shop. Both reload, so nothing from the old session lingers. */
+export function openSession(name, key) {
+  localStorage.setItem('sentinel_session_id', name)
+  if (key) localStorage.setItem(`sentinel_key_${name}`, key)
+  window.location.assign(window.location.pathname)
+}
+export function leaveSession() {
+  localStorage.removeItem(`sentinel_key_${SESSION_ID}`)
+  localStorage.removeItem('sentinel_session_id')
+  window.location.assign(window.location.pathname)
+}
+
 const WS_URL = BACKEND.replace(/^http/, 'ws') + `/ws?session=${SESSION_ID}`
 
 // How long to wait for a real backend before switching to demo mode (ms)
 const DEMO_FALLBACK_MS = 8000
+
+// How far back Now can be rewound: five minutes, a snapshot every five seconds
+const SNAPSHOTS = 60, SECONDS = 300
 
 export function useWebSocket() {
   const ws        = useRef(null)
@@ -67,6 +83,8 @@ export function useWebSocket() {
   const isPageVisible = useRef(!document.hidden)
 
   const [connected,       setConnected]       = useState(false)
+  const [denied,          setDenied]          = useState(false)
+  const [drill,           setDrill]           = useState(null)  // { scenario, startedAt, noticedAt }
   const [demoMode,        setDemoMode]        = useState(false)
   const [health,          setHealth]          = useState({})
   const [healthHistory,   setHealthHistory]   = useState([])
@@ -80,6 +98,25 @@ export function useWebSocket() {
 
   const currentScenarioRef = useRef(currentScenario)
   currentScenarioRef.current = currentScenario
+  const coverageRef = useRef(null)
+  coverageRef.current = coverage
+
+  const noticed = useCallback(() => {
+    setDrill(d => d?.startedAt && !d.noticedAt ? { ...d, noticedAt: Date.now() } : d)
+  }, [])
+
+  // The last time each drill was noticed, shown on its button.
+  const [records, setRecords] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('sentinel-drill-times')) ?? {} } catch { return {} }
+  })
+  useEffect(() => {
+    if (!drill?.noticedAt || isMock.current) return  // made-up times are not a record
+    setRecords(prev => {
+      const next = { ...prev, [drill.scenario]: (drill.noticedAt - drill.startedAt) / 1000 }
+      localStorage.setItem('sentinel-drill-times', JSON.stringify(next))
+      return next
+    })
+  }, [drill?.noticedAt, drill?.scenario, drill?.startedAt])
 
   // ── Demo mode: generate mock state every second ──────────────────────────
   const startDemoMode = useCallback(() => {
@@ -94,8 +131,8 @@ export function useWebSocket() {
     setConnected(true)  // show as "Live" in sidebar
 
     // Seed initial state
-    setTimeseries(generateInitialTimeseries(60))
-    setHealthHistory(generateInitialHealthHistory(40))
+    setTimeseries(generateInitialTimeseries(SECONDS))
+    setHealthHistory(generateInitialHealthHistory(SNAPSHOTS))
     setHealth(generateHealthSnapshot())
     setCoverage(generateCoverage())
 
@@ -111,25 +148,22 @@ export function useWebSocket() {
       const errorRate  = +((buf.filter(l => l.status_code >= 400).length / buf.length) * 100).toFixed(1)
       setLiveStats({ avgLatency, errorRate, rps: batch.length, maxLatency })
       setRecentLogs(prev => [...batch, ...prev].slice(0, 200))
-      setTimeseries(prev => [...prev, generateTimeseriesPoint()].slice(-120))
+      setTimeseries(prev => [...prev, generateTimeseriesPoint()].slice(-SECONDS))
 
       // Health every 5s
       if (Date.now() % 5000 < 1100) {
         const snap = generateHealthSnapshot()
         setHealth(snap)
-        setHealthHistory(prev => [...prev.slice(-39), { ts: Date.now(), data: snap }])
+        setHealthHistory(prev => [...prev.slice(1 - SNAPSHOTS), { ts: Date.now(), data: snap, coverage: coverageRef.current }])
       }
 
       // Anomalies when in a failure scenario
       const anom = generateAnomalies()
-      if (anom.length > 0) {
-        setAnomalies(anom)
-        setAiAnalyses(generateAiAnalyses(anom))
-      } else {
-        setAnomalies([])
-      }
+      setAnomalies(anom)
+      setAiAnalyses(generateAiAnalyses(anom))
+      if (anom.length) noticed()
     }, 1000)
-  }, [])
+  }, [noticed])
 
   const stopDemoMode = useCallback(() => {
     if (!isMock.current) return
@@ -158,10 +192,19 @@ export function useWebSocket() {
         setTimeseries(prev => {
           const map = new Map(prev.map(p => [p.second, p]))
           data.forEach(p => { if (!map.has(p.second)) map.set(p.second, p) })
-          return Array.from(map.values()).sort((a, b) => a.second.localeCompare(b.second)).slice(-120)
+          return Array.from(map.values()).sort((a, b) => a.second.localeCompare(b.second)).slice(-SECONDS)
         })
       }
     } catch {}
+  }, [])
+
+  // The minutes before this page was opened, rebuilt by the server.
+  const fetchHistory = useCallback(async () => {
+    try {
+      const past = await (await fetch(`${API_URL}/api/replay?minutes=5`, { headers: sessionHeaders() })).json()
+      if (!Array.isArray(past) || isMock.current) return
+      setHealthHistory(prev => [...past.filter(s => !prev[0] || s.ts < prev[0].ts - 2000), ...prev].slice(-SNAPSHOTS))
+    } catch { /* the history fills up as new readings arrive */ }
   }, [])
 
   // ── WebSocket connection ──────────────────────────────────────────────────
@@ -192,7 +235,9 @@ export function useWebSocket() {
         }
         stopDemoMode()
         setConnected(true)
+        setDenied(false)
         fetchTimeseries()
+        fetchHistory()
       }
 
       socket.onclose = () => {
@@ -205,6 +250,11 @@ export function useWebSocket() {
               demoTimer.current = null
             }, DEMO_FALLBACK_MS)
           }
+        }
+        // A refused key looks like any other dropped connection from here, so ask.
+        if (SESSION_ID.startsWith('live-')) {
+          fetch(`${API_URL}/api/scenario`, { headers: sessionHeaders() })
+            .then(r => { if (!disposed) setDenied(r.status === 401) }).catch(() => {})
         }
         reconnectTimer = setTimeout(connect, 2000)
       }
@@ -220,10 +270,11 @@ export function useWebSocket() {
         switch (msg.type) {
           case 'health':
             setHealth(msg.data)
-            setHealthHistory(prev => [...prev.slice(-39), { ts: Date.now(), data: msg.data }])
+            setHealthHistory(prev => [...prev.slice(1 - SNAPSHOTS), { ts: Date.now(), data: msg.data, coverage: coverageRef.current }])
             break
 
           case 'anomaly':
+            noticed()
             setAnomalies(prev =>
               prev.some(a => a.id === msg.data.id) ? prev : [msg.data, ...prev].slice(0, 50)
             )
@@ -241,6 +292,7 @@ export function useWebSocket() {
 
           case 'init_anomalies':
             setAnomalies(msg.data)
+            setAiAnalyses(prev => ({ ...Object.fromEntries(msg.data.filter(a => a.analysis).map(a => [a.id, a.analysis])), ...prev }))
             break
 
           case 'ai_analysis':
@@ -265,7 +317,7 @@ export function useWebSocket() {
               avg_latency: Math.round(avgLat),
               req_count:   batch.length,
               errors,
-            }].slice(-120))
+            }].slice(-SECONDS))
             setRecentLogs(prev => [...batch, ...prev].slice(0, 200))
             break
           }
@@ -273,6 +325,8 @@ export function useWebSocket() {
           case 'scenario_change':
             if (msg.data?.scenario) {
               setCurrentScenario(msg.data.scenario)
+              setDrill(d => msg.data.scenario === 'normal' ? null
+                : d?.scenario === msg.data.scenario ? d : { scenario: msg.data.scenario })
               logBuffer.current = []
             }
             break
@@ -304,18 +358,15 @@ export function useWebSocket() {
       }
       clearInterval(demoLoop.current)
     }
-  }, [fetchTimeseries, startDemoMode, stopDemoMode])
+  }, [fetchTimeseries, startDemoMode, stopDemoMode, noticed, fetchHistory])
 
   // ── Scenario injection ────────────────────────────────────────────────────
   const injectScenario = useCallback(async (scenario, intensity = 1.0) => {
+    setDrill(scenario === 'normal' ? null : { scenario, startedAt: Date.now() })
     if (isMock.current) {
       logBuffer.current = []
       setCurrentScenario(scenario)
       setMockScenario(scenario)
-      // Immediately reflect scenario in anomalies
-      const anom = generateAnomalies()
-      setAnomalies(anom)
-      setAiAnalyses(generateAiAnalyses(anom))
       return
     }
     const response = await fetch(`${API_URL}/api/scenario`, {
@@ -323,7 +374,10 @@ export function useWebSocket() {
       headers: sessionHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ scenario, intensity }),
     })
-    if (!response.ok) throw new Error(`Scenario could not be applied (HTTP ${response.status}).`)
+    if (!response.ok) {
+      setDrill(null)
+      throw new Error(response.status === 429 ? 'Too many drills in a row. Try again in a minute.' : 'The drill could not be started. Try again.')
+    }
     logBuffer.current = []
     setCurrentScenario(scenario)
   }, [])
@@ -345,17 +399,8 @@ export function useWebSocket() {
 
   const sendChat = useCallback(async (message, history) => {
     if (isMock.current) {
-      // Minimal mock chat response
       await new Promise(r => setTimeout(r, 800))
-      const scenario = getMockScenario()
-      const responses = {
-        normal:        'All systems are healthy. Latency is nominal at ~80ms, error rate below 1%. No active incidents.',
-        db_slowdown:   'Root cause: database connection pool exhausted. Auth service is queuing 28 connections against a pool of 10. Cascade path: Auth (500ms) → Cart (timeouts) → Checkout (503s). Recommend: increase pool size and add circuit breaker.',
-        memory_leak:   'Memory leak detected on search service. Heap growing ~12MB/min. GC pauses causing latency spikes. Restart the service immediately and cap the in-memory product cache.',
-        rate_limit_cascade:    'Rate limit cascade: auth returning 429s from a traffic spike. All login-dependent services are stalled. Block the source subnet in WAF and temporarily raise rate limit for internal services.',
-        network_partition: 'Network partition in us-east-1b AZ. Inventory is unreachable causing 65% cart failures. Reroute traffic to us-east-1a replica and enable stale-read fallback.',
-      }
-      return { response: responses[scenario] || responses.normal }
+      return { response: mockAnswer() }
     }
     const r = await fetch(`${API_URL}/api/chat`, {
       method:  'POST',
@@ -365,10 +410,17 @@ export function useWebSocket() {
     return r.json()
   }, [])
 
+  /** What was measured around one incident, from before it began. */
+  const getTrace = useCallback(async id => {
+    if (isMock.current) return null
+    const r = await fetch(`${API_URL}/api/incidents/${id}/trace`, { headers: sessionHeaders() })
+    return r.ok ? r.json() : null
+  }, [])
+
   const getIncidentReport = useCallback(async () => {
     if (isMock.current) {
       await new Promise(r => setTimeout(r, 600))
-      return { report: '## Incident Summary\nActive failure scenario detected across 3 services.\n\n## Root Cause\nSee Incidents page for full cascade chain.\n\n## Resolution\nUse scenario controls to restore normal operation.' }
+      return { report: `## Incident report\n\n${mockAnswer()}` }
     }
     const r = await fetch(`${API_URL}/api/incident-report`, {
       method: 'POST',
@@ -378,9 +430,9 @@ export function useWebSocket() {
   }, [])
 
   return {
-    connected, demoMode, health, healthHistory, anomalies, aiAnalyses, coverage,
+    connected, denied, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
-    injectScenario, sendChat, getIncidentReport, rehearse,
+    injectScenario, sendChat, getIncidentReport, getTrace, rehearse, records,
   }
 }

@@ -1,0 +1,89 @@
+/* Colour has three jobs and no others.
+   Violet: the sea, Sentinel's ground.
+   Light (pale yellow): what Sentinel can see, and what you have selected.
+   Alarm (coral): something is wrong. Healthy things stay plain, so trouble
+   is the only thing that shouts. */
+:root {
+  color-scheme: light;
+  --bg: #ebe7f6;        --raised: #f8f6fd;     --sunk: #ddd6ef;
+  --ink: #1f1442;       --soft: #574c7c;       --line: #c8bfe1;
+  --accent: #5426b8;    --on-accent: #ffffff;
+  --alarm: #b72f12;     --alarm-wash: #fbdfd6; --alarm-bright: #ff7a59;
+  --light: #ffe768;     --on-light: #1f1442;
+  --sea: #2d1a66;       --sea-deep: #21114f;   --sea-line: #6a55ad;   --on-sea: #efeaff;  --on-sea-soft: #b9abe6;
+  --trace: #5426b8;     --band: #d3c8ee;
+}
+:root[data-palette='dusk'] {
+  color-scheme: dark;
+  --bg: #251b4a;        --raised: #30255c;     --sunk: #1d143d;
+  --ink: #f2eeff;       --soft: #b9aedd;       --line: #4a3d7d;
+  --accent: #cdbbff;    --on-accent: #21164a;
+  --alarm: #ff8f73;     --alarm-wash: #552645; --alarm-bright: #ff8162;
+  --light: #ffe768;     --on-light: #1f1442;
+  --sea: #170e35;       --sea-deep: #110a29;   --sea-line: #57469a;   --on-sea: #efeaff;  --on-sea-soft: #a99bd8;
+  --trace: #cdbbff;     --band: #41347a;
+}
+/* For a dark room at 2 AM: nothing on the page is bright. */
+:root[data-palette='night'] {
+  color-scheme: dark;
+  --bg: #0c0819;        --raised: #151027;     --sunk: #07040f;
+  --ink: #c9c0e2;       --soft: #8f85ae;       --line: #2b2346;
+  --accent: #a591dd;    --on-accent: #0c0819;
+  --alarm: #e8775c;     --alarm-wash: #2f1420; --alarm-bright: #d9634a;
+  --light: #c9b653;     --on-light: #0c0819;
+  --sea: #100a22;       --sea-deep: #0a0617;   --sea-line: #3a2f61;   --on-sea: #c9c0e2;  --on-sea-soft: #8f85ae;
+  --trace: #a591dd;     --band: #251c42;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; scrollbar-color: var(--line) transparent; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 400 1rem/1.5 'Sofia Sans Variable', 'Segoe UI', system-ui, sans-serif;
+  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+}
+h1, h2, .display { font-family: 'Sofia Sans Extra Condensed Variable', 'Arial Narrow', sans-serif; font-weight: 800; line-height: 0.95; text-wrap: balance; }
+h1 { font-size: clamp(3rem, 6.2vw, 5.25rem); }
+h2 { font-size: 2.125rem; line-height: 1.05; }
+h3 { font-size: 1.0625rem; font-weight: 700; line-height: 1.3; }
+p { text-wrap: pretty; max-width: 68ch; }
+a { color: var(--accent); text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+.soft { color: var(--soft); }
+.small { font-size: 0.875rem; }
+.alarm { color: var(--alarm); }
+.lede { font-size: 1.1875rem; line-height: 1.45; color: var(--soft); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; }
+button:disabled { cursor: not-allowed; opacity: 0.55; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+  min-height: 2.625rem; padding: 0.4rem 1.05rem; border-radius: 6px;
+  font-weight: 650; text-decoration: none; white-space: nowrap;
+  color: var(--ink); border: 1.5px solid var(--line); background: transparent;
+  transition: background-color 120ms, border-color 120ms;
+}
+.btn:hover:not(:disabled) { border-color: var(--ink); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn.primary:hover:not(:disabled) { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.btn.small { min-height: 2.125rem; padding: 0.2rem 0.75rem; font-size: 0.9375rem; }
+.link { color: var(--accent); font-weight: 650; text-decoration: underline; text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+.link:hover, a:hover { text-decoration-thickness: 2px; }
+
+.field { display: block; width: 100%; min-height: 2.625rem; padding: 0.4rem 0.75rem; border-radius: 6px; border: 1.5px solid var(--line); background: var(--raised); }
+.field::placeholder { color: var(--soft); opacity: 1; }
+.field:focus { outline: 3px solid var(--accent); outline-offset: 0; }
+
+/* Selected means lit. Tabs, switches and filters all follow this. */
+.choice { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--sunk); }
+.choice button { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-height: 2rem; padding: 0 0.75rem; border-radius: 6px; color: var(--soft); font-weight: 600; font-size: 0.9375rem; white-space: nowrap; }
+.choice button:hover { color: var(--ink); }
+.choice button[aria-checked='true'], .choice button[aria-pressed='true'] { background: var(--light); color: var(--on-light); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+}
