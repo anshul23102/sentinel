@@ -12,14 +12,14 @@ from datetime import datetime, timezone
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, Request, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import Depends, FastAPI, Header, Path, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data  # noqa: E402
+from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data, save_analysis  # noqa: E402
 from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS  # noqa: E402
 from anomaly_detector import process_log_batch, get_health_snapshot, restore_learned, run_anomaly_scan, save_learned  # noqa: E402
 from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_report  # noqa: E402
@@ -29,6 +29,7 @@ import blind_spots  # noqa: E402
 import coverage  # noqa: E402
 import notify  # noqa: E402
 import otlp  # noqa: E402
+import replay  # noqa: E402
 import session_manager  # noqa: E402
 from session_manager import is_live_session  # noqa: E402
 import state  # noqa: E402
@@ -186,6 +187,7 @@ async def _detect_and_publish(sid: str, logs: list[dict]) -> list[dict]:
         await manager.broadcast(sid, {"type": "anomaly", "data": anomaly})
         _start_ai_analysis(sid, anomaly)
     notify.alerts(sid, new_anomalies)
+    await _keep_traces(sid, [i for ended in resolved for i in ended["ids"]])
     return new_anomalies
 
 _ai_tasks: set[asyncio.Task] = set()   # asyncio only keeps weak references to tasks
@@ -207,12 +209,23 @@ async def log_pipeline(sid: str):
     await run_generator(sid, broadcast_and_detect, rps=LOG_RPS,
                         should_run=lambda: state.hold_lease(sid, "log_pipeline"))
 
+async def _keep_traces(sid: str, ids: list[int]) -> None:
+    for incident_id in ids:
+        try:
+            await replay.keep_trace(sid, incident_id)
+        except Exception as e:
+            print(f"[replay] could not save the trace of incident {incident_id}: {type(e).__name__}: {e}")
+
 async def _async_ai_analysis(sid: str, anomaly: dict):
     """Run AI root cause analysis in background and broadcast result."""
+    if anomaly.get("id") is not None:
+        await _keep_traces(sid, [anomaly["id"]])     # the lead-up, before it is pruned
     try:
         # A cascade is best explained by the endpoint it probably started at.
         recent_logs = await get_recent_logs(sid, 120, anomaly.get("origin") or anomaly["endpoint"])
         result      = await analyze_anomaly(sid, anomaly, recent_logs)
+        if anomaly.get("id") is not None:
+            await save_analysis(sid, anomaly["id"], result)
         await manager.broadcast(sid, {"type": "ai_analysis", "data": result})
     except Exception as e:
         print(f"[AI] Analysis failed for {anomaly.get('endpoint')}: {e}")
@@ -242,6 +255,7 @@ async def periodic_scan(sid: str):
             _start_ai_analysis(sid, anomaly)
         notify.alerts(sid, found)
         notify.resolved(sid, ended)
+        await _keep_traces(sid, [i for e in ended for i in e["ids"]])
         health = await get_health_snapshot(sid)
         await manager.broadcast(sid, {"type": "health", "data": health})
         _last_monitoring_cycle[sid] = time.time()
@@ -377,6 +391,19 @@ async def stats(minutes: int = 5, sid: str = Depends(get_session_id)):
 async def timeseries(minutes: int = 10, sid: str = Depends(get_session_id)):
     return await get_timeseries(sid, minutes)
 
+@app.get("/api/replay", dependencies=[Depends(rate_limit("replay", limit=20, window_seconds=60))])
+async def get_replay(minutes: int = 5, sid: str = Depends(get_session_id)):
+    """The health of every endpoint at each moment of the last few minutes."""
+    return await replay.snapshots(sid, minutes)
+
+@app.get("/api/incidents/{incident_id}/trace", dependencies=[Depends(rate_limit("trace", limit=60, window_seconds=60))])
+async def get_trace(incident_id: int = Path(..., ge=1, le=2**63 - 1), sid: str = Depends(get_session_id)):
+    """What was measured around one incident, from before it began."""
+    found = await replay.trace(sid, incident_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="No such incident")
+    return found
+
 @app.get("/api/scenario", dependencies=[Depends(rate_limit("scenario-get", limit=60, window_seconds=60))])
 async def get_scenario(sid: str = Depends(get_session_id)):
     return {"current": await get_current_scenario(sid), "available": list(SCENARIOS.keys())}
@@ -483,7 +510,9 @@ async def export_incidents(format: str = "csv", limit: int = 1000, sid: str = De
         # root_cause_chain is a list (already parsed by get_recent_anomalies)
         # — flatten it to a string so it fits a CSV cell instead of breaking
         # the writer on a non-scalar value.
-        rows = [{**row, "root_cause_chain": json.dumps(row.get("root_cause_chain", []))} for row in incidents]
+        rows = [{**row, "root_cause_chain": json.dumps(row.get("root_cause_chain", [])),
+                 "affected_endpoints": " ".join(row.get("affected_endpoints") or []),
+                 "analysis": (row.get("analysis") or {}).get("analysis", "")} for row in incidents]
         writer = csv.DictWriter(output, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
@@ -653,7 +682,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         # try/finally as the main loop or the connection never gets cleaned up
         # and becomes a permanent zombie in manager.active.
         health          = await get_health_snapshot(sid)
-        recent_anomalies = await get_recent_anomalies(sid, 10)
+        recent_anomalies = await get_recent_anomalies(sid, 50)
         await ws.send_json({"type": "session",          "data": {"session_id": sid}})
         await ws.send_json({"type": "health",          "data": health})
         await ws.send_json({"type": "coverage",        "data": await coverage.overview(sid)})

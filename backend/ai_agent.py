@@ -30,17 +30,18 @@ BASE_SYSTEM_PROMPT = """You are Sentinel, an expert SRE AI embedded inside a liv
 You have real-time access to API health, error rates, latency metrics, and anomaly logs.
 
 Personality:
-- Direct, concise, sharp — engineers need fast answers at 3AM
+- Direct, concise, sharp: engineers need fast answers at 3AM
 - Match the tone to the question: diagnostic questions get structured analysis, follow-up questions get conversational replies
-- Do NOT always repeat "Root Cause / Evidence / Fix Steps" — only use that structure when you are doing a fresh diagnosis
+- Do NOT always repeat "Root Cause / Evidence / Fix Steps": only use that structure when you are doing a fresh diagnosis
 - If someone asks a follow-up like "are you sure?", "why?", "tell me more", "how do I fix it?", respond conversationally based on what was already discussed
 - Use technical terminology but be clear
-- Format root cause chains as: ServiceA → ServiceB → Impact
+- Describe a chain of causes in a sentence: the cart slowed down first, then checkout, which waits for it
+- Write plain, short sentences. Never use em dashes, arrows, emoji or symbols in place of words
 - Use bullet points and bold headers only when it aids clarity, not as a template
 
 When diagnosing a fresh issue, look for:
 1. Error cascades (one service failing causing others to fail)
-2. Latency correlation (slow DB → slow API → user timeouts)
+2. Latency correlation (a slow database makes the API slow, then users time out)
 3. Traffic patterns (sudden spikes, drops, rate limiting)
 4. Service dependencies (root vs downstream victim)
 
@@ -54,7 +55,7 @@ How to read the data:
 def _source_note(sid: str) -> str:
     if is_live_session(sid):
         return "\n\nThis session receives telemetry from a real service. You know nothing about its architecture beyond the data shown."
-    return "\n\nThis session shows NexusCommerce, a simulated online shop used for demonstration."
+    return "\n\nThis session shows Tidewater, a simulated online shop used for practice."
 
 def _compact(data) -> str:
     """No indentation: whitespace counts against the model's token allowance."""
@@ -104,7 +105,7 @@ async def analyze_anomaly(sid: str, anomaly: dict, recent_logs: list[dict]) -> d
     log_summary = _summarize_logs(recent_logs, subject)
     health = await get_health_snapshot(sid)
 
-    prompt = f"""ANOMALY: {anomaly['anomaly_type']} on {anomaly['endpoint']} — Severity: {anomaly['severity']}
+    prompt = f"""ANOMALY: {anomaly['anomaly_type']} on {anomaly['endpoint']}, severity: {anomaly['severity']}
 Description: {anomaly['description']}
 Detected at: {anomaly['detected_at']}
 
@@ -117,7 +118,7 @@ Log data for {subject} (most recent requests):
 {json.dumps(log_summary, indent=2)}
 
 Give a sharp SRE diagnosis: what is actually happening, why, and the top 3 immediate actions to resolve it.
-Be specific to this anomaly — reference actual numbers from the logs. Under 250 words."""
+Be specific to this anomaly and use actual numbers from the logs. Plain short sentences, no arrows or em dashes. Under 200 words."""
 
     model = MODEL
     try:

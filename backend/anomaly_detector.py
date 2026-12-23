@@ -245,9 +245,9 @@ async def _load_detectors(sid: str) -> dict[str, RequestDetector]:
 
 
 async def get_health_snapshot(sid: str) -> dict:
-    """Current health of every endpoint this session has traffic for. Once an
-    endpoint's normal is known, "slow" means slow for that endpoint; before
-    that, fixed limits stand in."""
+    """Current health of every endpoint this session has traffic for. "Slow"
+    always means slow for that endpoint, so until its normal is known only
+    failing requests count against it."""
     detectors = await _load_detectors(sid)
     windows = await state.get_windows(sid, list(detectors))
     snapshot = {}
@@ -260,11 +260,9 @@ async def get_health_snapshot(sid: str) -> dict:
         base = detector.baseline() if detector.ready else None
         incident = detector.incident()
 
-        if incident and (incident["impact"] == "critical" or failing > 0.28):
+        if failing > 0.28 or (incident and incident["impact"] == "critical"):
             status = "critical"
-        elif failing > 0.28 or (base is None and avg > 600):
-            status = "critical"
-        elif incident or failing > 0.08 or (base is None and avg > 200):
+        elif incident or failing > 0.08:
             status = "degraded"
         else:
             status = "healthy"
