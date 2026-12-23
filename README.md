@@ -62,7 +62,7 @@ Sentinel has one detection engine and two data sources.
 
 | Data source | What it is | Session ids |
 |---|---|---|
-| **Built-in simulator** | A traffic generator for a fictional e-commerce backend (8 endpoints, 5 injectable failure scenarios). This is what the public demo runs, so anyone can break something and watch it get caught. | Any id (the browser generates a UUID) |
+| **Built-in simulator** | Tidewater, a traffic generator for a fictional online shop (8 endpoints, 5 injectable failure scenarios). This is what the public demo runs, so anyone can break something and watch it get caught. | Any id (the browser generates a UUID) |
 | **Real ingestion** (OpenTelemetry traces, or `POST /api/ingest`) | Your own service sends its requests and they go through the same detector, storage, and dashboard. No synthetic traffic is ever mixed in. | Must start with `live-` |
 
 See [Monitoring Your Own API](#monitoring-your-own-api) for the second one.
@@ -71,27 +71,17 @@ See [Monitoring Your Own API](#monitoring-your-own-api) for the second one.
 
 ## Screenshots
 
-> **Overview** - Live KPI dashboard with health score and scenario simulator
+**Now**, during a drill on the practice shop. Three endpoints are failing together, and Sentinel noticed after 4 seconds.
 
-<img width="1452" height="743" alt="Screenshot 2026-05-25 at 9 53 54 PM" src="https://github.com/user-attachments/assets/3b655921-6c49-4bcf-8e29-d6541c6aafcc" />
+![The Now page during a drill, with three endpoints marked as failing on the light disc](docs/screenshots/now.jpg)
 
-&nbsp;
+**Blind spots**, the smallest failure each endpoint would report.
 
-> **Incidents** - Root cause chain with cascade failure visualization
+![The Blind spots page, asking whether a slowdown would be noticed](docs/screenshots/blind-spots.jpg)
 
-<img width="1445" height="742" alt="Screenshot 2026-05-25 at 9 54 46 PM" src="https://github.com/user-attachments/assets/772c5e32-6b4b-476c-bdcd-f1849e54874d" />
+**Incidents**, with the measurements from before, during and after.
 
-&nbsp;
-
-> **Service Dependency Graph** - Real-time particle flow showing live traffic between microservices
-
-<img width="1455" height="748" alt="Screenshot 2026-05-25 at 9 54 22 PM" src="https://github.com/user-attachments/assets/27a5e128-23c0-4aae-9ae3-cd7a9b73be2d" />
-
-&nbsp;
-
-> **AI Assistant** - Streaming chat powered by GPT-OSS 120B
-
-<img width="1449" height="734" alt="Screenshot 2026-05-25 at 9 54 55 PM" src="https://github.com/user-attachments/assets/133e8f6c-eabc-4e86-9e84-65d2fa89b70f" />
+![An incident with charts marking when it began and when it was noticed](docs/screenshots/incidents.jpg)
 
 ---
 
@@ -254,13 +244,17 @@ Rules, all enforced server side:
 
 ## Dashboard
 
-- Overview with live KPIs, charts, a service dependency graph, and a 40-snapshot health heatmap
-- Endpoints page with per-endpoint latency, P95, error rate, uptime, **error budget remaining and burn rate**
-- **Blind Spots page** with the smallest failure each endpoint would report, why, and a "would we know?" question box
-- Incidents page with the evidence chain behind every alert, AI diagnosis, and CSV or JSON export
-- Streaming AI assistant that is given the live system state
-- A client-side trend estimate on the Overview page (least-squares slope over the last 10 seconds) that warns when latency is heading toward its SLA
-- If no backend is reachable, the UI switches to a clearly labeled **Demo** mode that runs on local mock data in the same shapes the real API returns
+The interface is drawn like a lighthouse on a sea chart, because that is what Sentinel is: a light with sectors it cannot reach.
+
+- **Now** says the state of everything in one sentence. The light disc has a sector for each endpoint, and light reaching further means smaller failures would be noticed. Red-orange is only ever used for trouble.
+- **Rewind** the last five minutes: the headline, the disc, the endpoints and the charts all show the moment you pick. The server rebuilds it from the stored requests (`GET /api/replay`), so it works right after the page opens.
+- **Drills** break the practice shop and time how long Sentinel takes to notice.
+- **Endpoints** puts every endpoint on one scale: its speed compared with its own usual speed.
+- **Blind spots** answers "if this broke, would we know?" and shows the smallest failure each endpoint would report, and why.
+- **Incidents** shows when each one began, was noticed and recovered, with the measurements around it. Those are stored with the incident, so they are still there after the requests are pruned. CSV and JSON export.
+- **Ask** is a streaming assistant that is given the live state.
+- Day, Dusk and Night brightness, a command box (`/`), full keyboard use, and phone layouts.
+- With no server, the interface says so and runs on made-up readings in the same shapes.
 
 ---
 
@@ -271,7 +265,7 @@ Rules, all enforced server side:
 | **Backend** | Python 3.13, FastAPI, asyncpg, redis-py (asyncio), WebSockets, Server-Sent Events |
 | **AI** | Groq Cloud, GPT-OSS 120B, async client |
 | **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt) |
-| **Frontend** | React 19, Vite, Recharts, Canvas API |
+| **Frontend** | React 19, Vite, hand-drawn SVG charts, self-hosted Sofia Sans |
 | **Storage** | PostgreSQL for durable logs and anomalies, Redis for hot sliding-window state and scenario control |
 | **Delivery** | Docker Compose, GitHub Actions, CodeQL, Dependabot, config for Vercel (frontend) and Railway (backend) |
 
@@ -370,6 +364,8 @@ All routes are session scoped through the `X-Session-Id` header (letters, digits
 | `GET /api/health` | Per-endpoint health, SLO fields, and monitoring status | 120 per minute |
 | `GET /api/logs`, `/api/anomalies`, `/api/stats`, `/api/timeseries`, `/api/scenario` | Read data | 60 per minute |
 | `GET /api/incidents/export` | CSV or JSON export of anomalies | 10 per minute |
+| `GET /api/replay?minutes=5` | Health of every endpoint at each moment of the last minutes | 20 per minute |
+| `GET /api/incidents/{id}/trace` | Measurements around one incident | 60 per minute |
 | `GET /api/coverage` | Blind spots of every endpoint | 60 per minute |
 | `POST /api/rehearse` | Ask whether one failure would be caught | 30 per minute |
 | `POST /api/ingest` | Send real request logs | 60 per minute, none for registered sessions |
@@ -471,6 +467,7 @@ sentinel/
 |   +-- log_generator.py     # Traffic simulator and the 5 failure scenarios
 |   +-- state.py             # Redis: windows, learned models, locks and leases, event relay
 |   +-- db.py                # PostgreSQL via asyncpg: logs, anomalies, seasonal buckets, pruning
+|   +-- replay.py            # Rewinding the last minutes, measurements kept with incidents
 |   +-- ai_agent.py          # Groq integration: analysis, streaming chat, incident reports
 |   +-- prompt_guard.py      # Heuristic prompt-injection detection and input wrapping
 |   +-- ratelimit.py         # Redis fixed-window limiter, API key gate, proxy-trust logic
@@ -480,8 +477,9 @@ sentinel/
 |   +-- tests/               # pytest suite against real Postgres and Redis
 +-- frontend/
 |   +-- src/
-|       +-- pages/           # Overview, Endpoints, Blind Spots, Incidents, Assistant
-|       +-- components/      # Charts, service graph, heatmap, toasts, markdown renderer
+|       +-- pages/           # Landing, Now, Endpoints, BlindSpots, Incidents, Ask
+|       +-- components/      # Light disc, charts, replay bar, navigation, markdown renderer
+|       +-- lib/             # Wording, fault descriptions, routes
 |       +-- hooks/           # useWebSocket (live feed, session id, demo fallback), mockData
 +-- docker-compose.yml       # Postgres, Redis, backend, frontend
 +-- .github/workflows/       # CI (backend, frontend, docker smoke test) and CodeQL
