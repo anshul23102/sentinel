@@ -25,6 +25,7 @@ export function Strips({ series, marks = [], seconds = 300, per = 1, pinned = nu
   if (points.length < 2) return <p className="empty-note">The chart starts after a few seconds of traffic.</p>
   const end = points.at(-1).t, start = Math.max(points[0].t, end - seconds * 1000)
   const shown = points.filter(p => p.t >= start)
+  const seen = marks.filter(m => m.t >= start && m.t <= end), released = seen.filter(m => m.kind === 'release').sort((a, b) => b.t - a.t)
   const x = t => (t - start) / Math.max(1, end - start) * W
   const looked = at ?? pinned
   const near = looked == null || looked < start ? null : shown.reduce((a, b) => Math.abs(b.t - looked) < Math.abs(a.t - looked) ? b : a)
@@ -40,6 +41,12 @@ export function Strips({ series, marks = [], seconds = 300, per = 1, pinned = nu
               const box = e.currentTarget.querySelector('svg').getBoundingClientRect()
               setAt(start + Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)) * (end - start))
             }}>
+      {released.length > 0 && <p className="released"><span className="sr-only">Released: </span>
+        {released.map((m, i) => {
+          // Names that would run into the one after them are left to the line itself.
+          const at = x(m.t) / W * 100, next = i ? x(released[i - 1].t) / W * 100 : 200
+          return <span key={m.label + m.t} className={`${at > 60 ? 'late' : ''} ${next - at < 30 ? 'sr-only' : ''}`} style={{ left: `${at}%` }}>{m.label} released</span>
+        })}</p>}
       {rows.map(r => {
         const y = v => r.h - v / r.max * r.h
 // A pause in the traffic is left empty rather than drawn across.
@@ -59,7 +66,7 @@ export function Strips({ series, marks = [], seconds = 300, per = 1, pinned = nu
                 {r.area && <path className="area" d={area} />}
                 <path className="line" d={line} vectorEffect="non-scaling-stroke" />
               </g>
-              {marks.filter(m => m.t >= start && m.t <= end).map(m => <line key={m.label} className={`moment ${m.kind}`} x1={x(m.t)} x2={x(m.t)} y1="0" y2={r.h} vectorEffect="non-scaling-stroke" />)}
+              {seen.map(m => <line key={m.label + m.t} className={`moment ${m.kind}`} x1={x(m.t)} x2={x(m.t)} y1="0" y2={r.h} vectorEffect="non-scaling-stroke" />)}
               {near && <line className="cross" x1={x(near.t)} x2={x(near.t)} y1="0" y2={r.h} vectorEffect="non-scaling-stroke" />}
             </svg>
           </div>
@@ -67,7 +74,7 @@ export function Strips({ series, marks = [], seconds = 300, per = 1, pinned = nu
       })}
       <figcaption>
         <span>{clock(start)}</span>
-        {marks.filter(m => m.t >= start && m.t <= end).map(m => <span key={m.label} className={`moment-name ${m.kind} ${m.kind !== 'broke' && x(m.t) > W * 0.85 ? 'late' : ''}`} style={{ left: `${x(m.t) / W * 100}%` }}>{m.label}</span>)}
+        {seen.filter(m => m.kind !== 'release').map(m => <span key={m.label} className={`moment-name ${m.kind} ${m.kind !== 'broke' && x(m.t) > W * 0.85 ? 'late' : ''}`} style={{ left: `${x(m.t) / W * 100}%` }}>{m.label}</span>)}
         <span>{near ? clock(near.t) : clock(end)}</span>
       </figcaption>
     </figure>

@@ -69,6 +69,18 @@ def read_links(payload) -> dict[str, dict[str, tuple[str | None, str | None]]]:
     return traces
 
 
+def read_versions(payload) -> set[tuple[str, str]]:
+    """-> {(service, version)} for every service that states its version"""
+    found = set()
+    for resource in _items(payload, "resourceSpans"):
+        described = resource.get("resource")
+        names = _attributes(described.get("attributes")) if isinstance(described, dict) else {}
+        service, version = names.get("service.name"), names.get("service.version")
+        if isinstance(service, str) and isinstance(version, str):
+            found.add((service, version))
+    return found
+
+
 def read_traces(payload) -> tuple[list[dict], int]:
     """-> (request records, how many server spans could not be used)"""
     records, rejected = [], 0

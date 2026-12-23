@@ -206,7 +206,24 @@ exporters:
 
 Server spans with `http.route` and a status code become monitored requests. The spans in between show which endpoint called which, so **the dependency map draws itself**, even when each service exports its own part of a trace. That needs trace context to be passed along between services, which OpenTelemetry's HTTP instrumentation does, and the client spans to be exported too. The parts of a trace have two minutes to arrive, and a connection not used for a week is forgotten. Send unsampled traces, or traces sampled at random: tail sampling that keeps only slow or failed requests would distort what is normal.
 
-### 2b. Or send request logs
+### 2b. Tell Sentinel about releases
+
+New versions are a common cause of incidents, so Sentinel links an incident to what was released just before it: on the incident page, in the alert, on the charts and in what the AI assistant sees.
+
+If your traces carry `service.version`, there is nothing to do: a version not seen before is a release, and so is a return to an old one. Otherwise add one line to the release process, just before the rollout starts:
+
+```bash
+curl -X POST https://your-sentinel-host/api/releases \
+  -H "Content-Type: application/json" \
+  -H "X-Session-Id: live-shop" -H "X-Session-Key: your-key" \
+  -d '{"service": "seats", "version": "3.0"}'
+```
+
+`service` has to match the service name in your traces or logs. The reply lists the endpoints it serves, so an empty list means the name matched nothing. Leave `service` out for a change that concerns everything.
+
+An incident is linked to the latest release in the 30 minutes before it began, and only if that release was of the service in trouble or of one it relies on. That makes it a lead, not proof.
+
+### 2c. Or send request logs
 
 Send request logs to `POST /api/ingest`. Use a session id that starts with `live-`, which guarantees no synthetic traffic is generated for it.
 
@@ -240,6 +257,7 @@ Rules, all enforced server side:
 | **DB Slowdown** | Connection pool exhaustion; checkout, orders and cart slow to about 850 ms with 15% errors |
 | **Memory Leak** | Heap pressure builds over roughly 45 seconds; search and products degrade progressively |
 | **Rate Limit Cascade** | Auth 429s ripple through the login-dependent endpoints |
+| **Bad Release** | A new version of the cart service goes out; 45% of cart and checkout requests fail |
 | **Network Partition** | Inventory unreachable; 65% of the affected requests fail |
 | **Normal** | Healthy baseline, about 72 ms latency and under 1% errors |
 
@@ -371,6 +389,8 @@ All routes are session scoped through the `X-Session-Id` header (letters, digits
 | `GET /api/replay?minutes=5` | Health of every endpoint at each moment of the last minutes | 20 per minute |
 | `GET /api/incidents/{id}/trace` | Measurements around one incident | 60 per minute |
 | `GET /api/calls` | Which endpoint calls which, read from traces | 60 per minute |
+| `GET /api/releases` | Recent releases | 60 per minute |
+| `POST /api/releases` | Report that a version is going out now | 30 per minute |
 | `GET /api/coverage` | Blind spots of every endpoint | 60 per minute |
 | `POST /api/rehearse` | Ask whether one failure would be caught | 30 per minute |
 | `POST /api/ingest` | Send real request logs | 60 per minute, none for registered sessions |
@@ -441,6 +461,7 @@ Stated plainly, because they shape how to read the results.
 - **Faults that do not change latency, errors or traffic are invisible.** Sentinel sees requests, not CPU, disk or memory. The CPU and disk rows above show it.
 - **It needs a minute to learn.** Until an endpoint has 60 requests over 60 seconds, only the fixed failure limit applies.
 - **Origin ranking is a statistical hint**, not proof. It knows which endpoint calls which only for services that send traces, and it can only name endpoints it monitors, not a database or a network behind them.
+- **A linked release is a coincidence in time**, narrowed down by who relies on whom. A team that releases every few minutes will see unrelated ones linked.
 - **The traffic layer needs two days** of real history (6 minutes in the demo, whose day lasts 3 minutes).
 - **The demo data is synthetic**, and the simulated failures are easier to find than real ones.
 - **Only registered sessions are private.** For any other, the session id is an identifier, not a credential. Treat it like an unlisted URL.
@@ -469,10 +490,11 @@ sentinel/
 |   +-- seasonal.py          # Holt forecast
 |   +-- scripts/             # Simulator evaluation and the two real-data benchmarks
 |   +-- slo.py               # Error budget and burn rate (pure math)
-|   +-- log_generator.py     # Traffic simulator and the 5 failure scenarios
+|   +-- log_generator.py     # Traffic simulator and the 6 scenarios
 |   +-- state.py             # Redis: windows, learned models, locks and leases, event relay
 |   +-- db.py                # PostgreSQL via asyncpg: logs, anomalies, seasonal buckets, pruning
 |   +-- calls.py             # Which endpoint calls which, joined from parts of traces
+|   +-- releases.py          # Learns about releases and links incidents to them
 |   +-- replay.py            # Rewinding the last minutes, measurements kept with incidents
 |   +-- ai_agent.py          # Groq integration: analysis, streaming chat, incident reports
 |   +-- prompt_guard.py      # Heuristic prompt-injection detection and input wrapping

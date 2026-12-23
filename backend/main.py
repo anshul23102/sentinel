@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data, save_analysis  # noqa: E402
+from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data, save_analysis, get_releases, get_services  # noqa: E402
 from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS  # noqa: E402
 from anomaly_detector import process_log_batch, get_health_snapshot, restore_learned, run_anomaly_scan, save_learned  # noqa: E402
 from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_report  # noqa: E402
@@ -29,6 +29,7 @@ import blind_spots  # noqa: E402
 import calls  # noqa: E402
 import coverage  # noqa: E402
 import notify  # noqa: E402
+import releases  # noqa: E402
 import otlp  # noqa: E402
 import replay  # noqa: E402
 import session_manager  # noqa: E402
@@ -419,6 +420,27 @@ async def get_coverage(sid: str = Depends(get_session_id)):
     """What would be missed right now, per endpoint."""
     return await coverage.overview(sid)
 
+class ReleaseRequest(BaseModel):
+    version: str = Field(..., pattern=releases.NAME)
+    service: Optional[str] = Field(None, pattern=releases.NAME)
+
+@app.get("/api/releases", dependencies=[Depends(rate_limit("releases-get", limit=60, window_seconds=60))])
+async def list_releases(limit: int = 50, sid: str = Depends(get_session_id)):
+    """Recent releases, latest first."""
+    return await get_releases(sid, limit)
+
+@app.post("/api/releases", dependencies=[Depends(rate_limit("releases", limit=30, window_seconds=60)), Depends(require_api_key)])
+async def report_release(req: ReleaseRequest, sid: str = Depends(get_session_id)):
+    """A release process says that a new version is going out now. The time is
+    the server's, as everywhere. Without a service it concerns all of them."""
+    release = await releases.record(sid, req.version, req.service)
+    if release:
+        await manager.broadcast(sid, {"type": "release", "data": release})
+    serving = await get_services(sid)
+    reached = set().union(*serving.values()) if req.service is None else serving.get(req.service, set())
+    # An empty list tells the caller that the name matches no monitored service.
+    return {"recorded": release is not None, "release": release, "endpoints": sorted(reached)}
+
 class RehearseRequest(BaseModel):
     endpoint: str = Field(..., max_length=200)
     fault: Literal["slowdown", "hanging", "errors", "silence"]
@@ -445,6 +467,10 @@ async def inject_scenario(req: ScenarioRequest, sid: str = Depends(get_session_i
         raise HTTPException(409, "Failure simulation is disabled for live-* sessions: they only ever contain data sent to /api/ingest.")
     if req.scenario not in SCENARIOS:
         raise HTTPException(400, f"Unknown scenario. Valid: {list(SCENARIOS.keys())}")
+    if service := SCENARIOS[req.scenario].get("releases"):
+        number = 1 + sum(r["service"] == service for r in await get_releases(sid, 1000))
+        if release := await releases.record(sid, f"2.{number}.0", service):
+            await manager.broadcast(sid, {"type": "release", "data": release})
     await set_scenario(sid, req.scenario, req.intensity)
     await manager.broadcast(sid, {
         "type": "scenario_change",
@@ -518,6 +544,8 @@ async def export_incidents(format: str = "csv", limit: int = 1000, sid: str = De
         # the writer on a non-scalar value.
         rows = [{**row, "root_cause_chain": json.dumps(row.get("root_cause_chain", [])),
                  "affected_endpoints": " ".join(row.get("affected_endpoints") or []),
+                 "accounts_for": " ".join(row.get("accounts_for") or []),
+                 "release": " ".join(filter(None, ((row.get("release") or {}).get(k) for k in ("service", "version")))),
                  "analysis": (row.get("analysis") or {}).get("analysis", "")} for row in incidents]
         writer = csv.DictWriter(output, fieldnames=rows[0].keys())
         writer.writeheader()
@@ -637,6 +665,9 @@ async def ingest_traces(request: Request, sid: str = Depends(get_session_id)):
         payload = json.loads(raw)
     except (ValueError, RecursionError, zlib.error):
         raise HTTPException(400, "The body is not valid JSON")
+    # Before the requests, so that an incident they open can point to it.
+    for release in await releases.notice(sid, otlp.read_versions(payload)):
+        await manager.broadcast(sid, {"type": "release", "data": release})
     records, rejected = otlp.read_traces(payload)
     rejected += max(0, len(records) - MAX_OTLP_SPANS)
     records = records[:MAX_OTLP_SPANS]
@@ -697,6 +728,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         await ws.send_json({"type": "health",          "data": health})
         await ws.send_json({"type": "coverage",        "data": await coverage.overview(sid)})
         await ws.send_json({"type": "calls",           "data": await calls.known(sid)})
+        await ws.send_json({"type": "releases",        "data": await get_releases(sid)})
         await ws.send_json({"type": "init_anomalies",  "data": recent_anomalies})
         await ws.send_json({"type": "scenario_change", "data": {"scenario": await get_current_scenario(sid)}})
         while True:

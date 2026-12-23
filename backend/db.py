@@ -98,6 +98,16 @@ async def _create_schema(conn) -> None:
             PRIMARY KEY (session_id, kind, endpoint)
         )
     """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS releases (
+            id BIGSERIAL PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            released_at TEXT NOT NULL,
+            service TEXT,
+            version TEXT NOT NULL
+        )
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_releases_sid ON releases(session_id, released_at)")
     # Migration for pre-existing installs: add session_id to tables that
     # predate multi-tenancy, backfilling old rows into one 'legacy' bucket.
     for table in ("logs", "anomalies", "incidents"):
@@ -154,7 +164,7 @@ async def bulk_insert_logs(session_id: str, logs: list[dict]):
         ])
 
 # What an incident carries beyond its own columns, kept so it reads the same after a reload.
-DETAIL_KEYS = ("affected_endpoints", "origin", "accounts_for", "started_seconds_ago")
+DETAIL_KEYS = ("affected_endpoints", "origin", "accounts_for", "release", "started_seconds_ago")
 
 async def insert_anomaly(session_id: str, anomaly: dict) -> int:
     async with _pool.acquire() as conn:
@@ -170,6 +180,36 @@ async def insert_anomaly(session_id: str, anomaly: dict) -> int:
             json.dumps({k: anomaly[k] for k in DETAIL_KEYS if k in anomaly}),
         )
         return row["id"]
+
+async def add_release(session_id: str, at: str, service: str | None, version: str, same_since: str, most: int | None = None) -> dict | None:
+    """Store a release, unless the service's latest one since `same_since` is of
+    the same version, or it already had `most` releases since then."""
+    async with _pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('sentinel:releases:' || $1))", session_id)
+        recent = await conn.fetch("""SELECT version FROM releases WHERE session_id = $1 AND service IS NOT DISTINCT FROM $2 AND released_at >= $3
+                                     ORDER BY released_at DESC, id DESC""", session_id, service, same_since)
+        if (recent and recent[0]["version"] == version) or (most is not None and len(recent) >= most):
+            return None
+        row = await conn.fetchrow("""INSERT INTO releases (session_id, released_at, service, version) VALUES ($1, $2, $3, $4)
+                                     RETURNING id, released_at, service, version""", session_id, at, service, version)
+        return dict(row)
+
+async def get_releases(session_id: str, limit: int = 50, since: str = "", until: str = "9") -> list[dict]:
+    """Releases between two moments, latest first."""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("""SELECT id, released_at, service, version FROM releases
+                                   WHERE session_id = $1 AND released_at >= $2 AND released_at <= $3
+                                   ORDER BY released_at DESC, id DESC LIMIT $4""", session_id, since, until, max(1, min(limit, MAX_ROW_LIMIT)))
+        return [dict(r) for r in rows]
+
+async def get_services(session_id: str) -> dict[str, set[str]]:
+    """{service: the endpoints it answered in the stored requests}"""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT DISTINCT service, endpoint FROM logs WHERE session_id = $1", session_id)
+    found: dict[str, set[str]] = {}
+    for r in rows:
+        found.setdefault(r["service"], set()).add(r["endpoint"])
+    return found
 
 async def save_analysis(session_id: str, anomaly_id: int, analysis: dict) -> None:
     async with _pool.acquire() as conn:
@@ -279,6 +319,7 @@ async def prune_old_anomalies(session_id: str, minutes: int = 1440):
     sparse and are the incident record, not high-volume raw data."""
     async with _pool.acquire() as conn:
         await conn.execute("DELETE FROM anomalies WHERE session_id = $1 AND detected_at < $2", session_id, _cutoff(minutes))
+        await conn.execute("DELETE FROM releases WHERE session_id = $1 AND released_at < $2", session_id, _cutoff(minutes))
 
 async def get_timeseries(session_id: str, minutes: int = 10):
     minutes = max(1, min(minutes, MAX_WINDOW_MINUTES))
@@ -339,5 +380,6 @@ async def delete_session_data(session_id: str):
     async with _pool.acquire() as conn:
         await conn.execute("DELETE FROM logs WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM anomalies WHERE session_id = $1", session_id)
+        await conn.execute("DELETE FROM releases WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM learned_models WHERE session_id = $1", session_id)

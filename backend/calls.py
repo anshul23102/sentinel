@@ -26,6 +26,17 @@ def _key(sid: str) -> str:
     return state._k(sid, "calls")
 
 
+def follow(links: dict[str, set[str]], start: str) -> set[str]:
+    """Everything reachable from `start`, without `start` itself."""
+    seen, queue = set(), [start]
+    while queue:
+        for name in links.get(queue.pop(), ()):
+            if name not in seen:
+                seen.add(name)
+                queue.append(name)
+    return seen - {start}
+
+
 def find(spans: dict[str, tuple[str | None, str | None]]) -> set[tuple[str, str]]:
     """(caller, called) for every request in one trace whose cause is known.
     Spans without a route, such as the outgoing request itself, are passed through."""

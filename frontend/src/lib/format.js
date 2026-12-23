@@ -31,6 +31,9 @@ export function percent(share) {
   const p = share * 100
   return `${p === 0 || p >= 10 ? Math.round(p) : p.toFixed(1)}%`
 }
+/** "cart-service 2.4.0" */
+export const releaseName = r => r.service ? `${r.service} ${r.version}` : `Version ${r.version}`
+export const releaseMark = r => ({ t: +toDate(r.released_at), label: releaseName(r), kind: 'release' })
 const times = n => `${n >= 10 ? Math.round(n) : n.toFixed(1)}x`
 
 /** What one endpoint is doing, in a few words. */

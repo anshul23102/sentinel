@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime, timezone
 from groq import AsyncGroq, RateLimitError
-from db import get_endpoint_stats, get_recent_anomalies
+from db import get_endpoint_stats, get_recent_anomalies, get_releases
 from anomaly_detector import get_health_snapshot
 import coverage
 from session_manager import is_live_session
@@ -49,6 +49,7 @@ How to read the data:
 - normal_p50_ms and normal_p95_ms are what each endpoint usually does. Judge slowness against those, never against a generic idea of "fast".
 - "learning": true means there is no baseline yet, so say that rather than guessing.
 - A cascade's "origin" is an estimate, not a proven cause: the endpoint that changed most relative to its own normal, after setting aside callers whose trouble is accounted for by something they call.
+- A release shortly before an incident is a strong lead, not proof. Say what would confirm it, such as rolling back and watching.
 - "Blind spots" lists failures Sentinel could NOT detect in time at the moment. When asked whether everything is fine, a healthy endpoint with a blind spot is "nothing seen, but this would be missed", not "fine".
 - Separate what the numbers show from what you infer. If the logs do not show a cause, say what to check to find it.""" + SYSTEM_PROMPT_ADDENDUM
 
@@ -69,7 +70,8 @@ def _apology(exc: Exception) -> str:
         return "The AI model has reached its usage limit for the moment. Please try again in about a minute. Detection and alerts are not affected."
     return "AI error: something went wrong generating a response. Please try again."
 
-def _build_system_with_context(sid: str, health: dict, recent_anomalies: list, stats: list, blind: list[str] | None = None) -> str:
+def _build_system_with_context(sid: str, health: dict, recent_anomalies: list, stats: list, blind: list[str] | None = None,
+                               releases: list[dict] | None = None) -> str:
     """Inject live system state into the system message so user messages stay clean."""
     KEYS = {'anomaly_type', 'severity', 'endpoint', 'description', 'detected_at', 'resolved_at'}
     trimmed = [{k: v for k, v in a.items() if k in KEYS} for a in recent_anomalies[:5]]
@@ -79,6 +81,8 @@ def _build_system_with_context(sid: str, health: dict, recent_anomalies: list, s
         f"Recent anomalies ({len(recent_anomalies)} detected):\n"
         + _compact(trimmed) + "\n\n"
         "Blind spots right now:\n" + ("\n".join(blind[:12]) if blind else "none known") + "\n\n"
+        "Latest releases (service and version):\n"
+        + (_compact([{k: r[k] for k in ("released_at", "service", "version")} for r in releases]) if releases else "none reported") + "\n\n"
         "Endpoint stats (last 5 min):\n" + _compact(stats)
         + "\n--- END LIVE STATE ---"
     )
@@ -173,7 +177,7 @@ async def chat_stream(sid: str, message: str, conversation_history: list[dict]):
     recent_anomalies = await get_recent_anomalies(sid, 10)
     stats           = await get_endpoint_stats(sid, 5)
 
-    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats, await coverage.for_assistant(sid))
+    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats, await coverage.for_assistant(sid), await get_releases(sid, 5))
 
     messages = [{"role": "system", "content": system_with_context}]
     messages.extend(_clean_history(conversation_history))
@@ -207,7 +211,7 @@ async def chat(sid: str, message: str, conversation_history: list[dict]) -> str:
 
     # Live context goes into the system prompt ONCE — keeps conversation history clean
     # so the model can actually follow the thread instead of re-anchoring on the same data
-    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats, await coverage.for_assistant(sid))
+    system_with_context = _build_system_with_context(sid, health, recent_anomalies, stats, await coverage.for_assistant(sid), await get_releases(sid, 5))
 
     messages = [{"role": "system", "content": system_with_context}]
 

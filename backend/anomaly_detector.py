@@ -20,6 +20,7 @@ from redis.exceptions import LockError
 from sklearn.ensemble import IsolationForest
 
 import calls
+import releases
 import state
 from config import (
     ANOMALY_ERROR_RATE_CLEAR_THRESHOLD,
@@ -209,7 +210,7 @@ async def _describe_incident(sid: str, endpoint: str, event: dict) -> dict:
             "error_rate": round(rate, 3),
             "baseline_error_rate": round(usual, 4),
         }
-    return anomaly
+    return await releases.link(sid, anomaly, endpoint, event["onset"])
 
 
 def _build_evidence_chain(event: dict, mv_confidence: float = 0.0) -> list[dict]:
@@ -294,17 +295,6 @@ async def get_health_snapshot(sid: str) -> dict:
 EXPLAINS_SHARE = 0.1
 
 
-def _follow(links: dict[str, set[str]], start: str) -> set[str]:
-    """Everything reachable from `start`, without `start` itself."""
-    seen, queue = set(), [start]
-    while queue:
-        for name in links.get(queue.pop(), ()):
-            if name not in seen:
-                seen.add(name)
-                queue.append(name)
-    return seen - {start}
-
-
 def _accounts_for(incidents: dict[str, dict], pairs) -> dict[str, set[str]]:
     """{endpoint: the callers, near or far, whose trouble it can account for}"""
     needs: dict[str, set[str]] = {}
@@ -318,11 +308,11 @@ def _accounts_for(incidents: dict[str, dict], pairs) -> dict[str, set[str]]:
     victims: dict[str, set[str]] = {}
     for caller in incidents:
         slower, failing = added(caller)
-        for called in _follow(needs, caller) & incidents.keys():
+        for called in calls.follow(needs, caller) & incidents.keys():
             its_slower, its_failing = added(called)
             if (slower > 5 and its_slower >= EXPLAINS_SHARE * slower) or (failing > 0.02 and its_failing >= EXPLAINS_SHARE * failing):
                 victims.setdefault(called, set()).add(caller)
-    return {ep: _follow(victims, ep) for ep in incidents}
+    return {ep: calls.follow(victims, ep) for ep in incidents}
 
 
 def rank_origins(incidents: dict[str, dict], pairs=()) -> list[tuple[str, float, list[str]]]:
@@ -402,6 +392,7 @@ async def _cascade(sid: str, incidents: dict[str, dict], total: int, broadcast_f
         "origin": origin,
         "accounts_for": callers,
     }
+    await releases.link(sid, anomaly, origin, incidents[origin]["since"])
     await state.set_active_anomaly(sid, key, anomaly)
     return anomaly
 
@@ -442,7 +433,8 @@ async def _scan_traffic(sid: str, broadcast_fn, watching_since: float = 0.0) -> 
         result = detector.update(bucket, count)
         models[endpoint] = detector.to_state()
         if result["event"] == "opened":
-            found.append(_describe_traffic(endpoint, count, seconds, result))
+            # The change happened somewhere within this time bucket.
+            found.append(await releases.link(sid, _describe_traffic(endpoint, count, seconds, result), endpoint, bucket * seconds, slack=seconds))
         elif result["event"] == "resolved":
             await _announce_end(sid, endpoint, ["traffic_drop", "traffic_surge"], broadcast_fn)
     await state.save_models(sid, "traffic", models)

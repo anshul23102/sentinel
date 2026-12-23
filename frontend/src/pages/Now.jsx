@@ -6,7 +6,7 @@ import Requests from '../components/Requests'
 import { DRILLS, SHOP } from '../lib/shop'
 import { FAULTS } from '../lib/faults'
 import { go, href } from '../lib/route'
-import { asOf, byImportance, condition, duration, incidentTitle, isOpen, lasted, list, ms, plural, sentence, shortName, toDate } from '../lib/format'
+import { asOf, byImportance, condition, duration, incidentTitle, isOpen, lasted, list, ms, plural, releaseMark, releaseName, sentence, shortName, toDate } from '../lib/format'
 
 export function useNow(every = 1000) {
   const [now, setNow] = useState(() => Date.now())
@@ -21,10 +21,12 @@ function Headline({ health, coverage, incidents, now, rewound }) {
   const troubled = names.filter(n => health[n].status !== 'healthy')
   if (worst) {
     const from = worst.origin && `It looks like it started in ${shortName(worst.origin)}. `
+    const release = incidents.find(a => a.release)?.release
     return (
       <>
         <h1 className="alarm">{worst.affected_endpoints && troubled.length > worst.affected_endpoints.length ? `${troubled.length} endpoints are failing together` : incidentTitle(worst)}.</h1>
-        <p className="lede">{rewound ? 'By then it had been going on' : 'Going on'} for {duration(lasted(worst, now))}. {from}{incidents.length > 1 && `${incidents.length} incidents are open. `}</p>
+        <p className="lede">{rewound ? 'By then it had been going on' : 'Going on'} for {duration(lasted(worst, now))}. {from}{incidents.length > 1 && `${incidents.length} incidents are open. `}
+          {release && `${sentence(releaseName(release))} was released ${release.seconds_before < 5 ? 'about when' : `${duration(release.seconds_before)} before`} it began.`}</p>
         <p className="actions"><a className="btn primary" href={href('incidents', worst.id)}>See what happened</a><a className="btn" href={href('ask')}>Ask about it</a></p>
       </>
     )
@@ -67,7 +69,7 @@ function Drill({ drill, records, inject, tour, now, busy }) {
   return (
     <section className="drill" aria-label="Drill">
       <div><h2>Break something</h2><p className="small soft">{SHOP} is a practice shop, so go ahead. Sentinel is timed until it notices.</p>
-        <button className="link small" onClick={() => { setError(''); tour.start(setError) }}>Run all four in turn</button></div>
+        <button className="link small" onClick={() => { setError(''); tour.start(setError) }}>Run them all in turn</button></div>
       <ul>{Object.entries(DRILLS).map(([id, d]) => (
         <li key={id}><button onClick={() => start(id)} disabled={busy}><strong>{d.name}</strong><span>{records[id] ? `Last noticed in ${duration(records[id])}` : d.hits}</span></button></li>
       ))}</ul>
@@ -90,7 +92,7 @@ function Reading({ row, coverage }) {
   )
 }
 
-export default function Now({ health: latest, healthHistory, coverage: seen, anomalies, timeseries, recentLogs, drill, records, injectScenario, tour, externalSession, connected, calls }) {
+export default function Now({ health: latest, healthHistory, coverage: seen, anomalies, timeseries, recentLogs, drill, records, injectScenario, tour, externalSession, connected, calls, releases }) {
   const clockNow = useNow()
   const [pointed, setPointed] = useState(null)
   // Everything below describes one moment: now, or the one you rewound to.
@@ -104,6 +106,7 @@ export default function Now({ health: latest, healthHistory, coverage: seen, ano
   const rows = Object.entries(health).sort((a, b) => trouble(a[1]) - trouble(b[1]) || a[0].localeCompare(b[0]))
   const pick = ep => go('endpoints', ep)
   const marks = [
+    ...releases.map(releaseMark),
     drill?.startedAt && { t: drill.startedAt, label: 'Broke', kind: 'broke' },
     drill?.noticedAt && { t: drill.noticedAt, label: 'Noticed', kind: 'noticed' },
     !drill && incidents[0] && { t: +toDate(incidents[0].detected_at), label: 'Noticed', kind: 'noticed' },

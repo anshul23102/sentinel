@@ -4,7 +4,7 @@ import Markdown from '../components/Markdown'
 import { useNow } from './Now'
 import { sessionHeaders } from '../hooks/useWebSocket'
 import { href } from '../lib/route'
-import { KINDS, byImportance, clock, duration, incidentTitle, isOpen, lasted, list, median, percent, plural, shortName, toDate } from '../lib/format'
+import { KINDS, byImportance, clock, duration, incidentTitle, isOpen, lasted, list, median, percent, plural, releaseMark, releaseName, sentence, shortName, toDate } from '../lib/format'
 
 const API = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
 
@@ -17,9 +17,10 @@ async function download(format) {
 }
 
 /** When each incident began and ended, one line per endpoint. */
-function Timeline({ incidents, chosen, now }) {
-  const start = Math.max(now - 3600_000, Math.min(...incidents.map(a => +toDate(a.detected_at)))) - 5000
+function Timeline({ incidents, releases, chosen, now }) {
+  const start = Math.max(now - 3600_000, Math.min(...incidents.map(a => +toDate(a.release?.released_at ?? a.detected_at)))) - 5000
   const at = t => Math.min(100, Math.max(0, (t - start) / (now - start) * 100))
+  const out = releases.filter(r => +toDate(r.released_at) >= start)
   const lanes = [...new Set(incidents.map(a => a.endpoint))]
   return (
     <div className="lanes" aria-hidden="true">
@@ -31,6 +32,8 @@ function Timeline({ incidents, chosen, now }) {
           })}</div>
         </div>
       ))}
+      {out.length > 0 && <div className="releases"><span className="small">releases</span>
+        <div>{out.map(r => <i key={r.id} title={`${releaseName(r)}, ${clock(r.released_at)}`} style={{ left: `${at(+toDate(r.released_at))}%` }} />)}</div></div>}
       <p className="small soft"><span>{clock(start)}</span><span>now</span></p>
     </div>
   )
@@ -58,6 +61,7 @@ function Measured({ a, getTrace }) {
   const shown = names.includes(picked) ? picked : names[0]
   const noticed = +toDate(a.detected_at)
   const marks = [
+    a.release && releaseMark(a.release),
     a.started_seconds_ago ? { t: noticed - a.started_seconds_ago * 1000, label: 'Began', kind: 'broke' } : null,
     { t: noticed, label: 'Noticed', kind: 'noticed' },
     a.resolved_at && { t: +toDate(a.resolved_at), label: 'Recovered', kind: 'over' },
@@ -91,6 +95,7 @@ function Detail({ a, all, analysis, now, ask, getTrace }) {
       <h1 className={open ? 'alarm' : ''}>{incidentTitle(a)}.</h1>
       <p className="lede">{open ? `Going on for ${duration(lasted(a, now))}.` : `Over. It lasted ${duration(lasted(a, now))}.`} {a.severity === 'critical' ? 'Critical.' : 'A warning.'}</p>
       <dl className="moments">
+        {a.release && <div><dt>{sentence(releaseName(a.release))} released</dt><dd>{clock(a.release.released_at)}</dd></div>}
         {a.started_seconds_ago != null && <div><dt>Began about</dt><dd>{clock(toDate(a.detected_at) - a.started_seconds_ago * 1000)}</dd></div>}
         <div><dt>Noticed</dt><dd>{clock(a.detected_at)}</dd></div>
         <div><dt>Recovered</dt><dd>{open ? 'Not yet' : clock(a.resolved_at)}</dd></div>
@@ -122,7 +127,7 @@ function Detail({ a, all, analysis, now, ask, getTrace }) {
   )
 }
 
-export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, demoMode, externalSession }) {
+export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, demoMode, externalSession, releases }) {
   const now = useNow()
   const [state, setState] = useState('all')
   const [kind, setKind] = useState('')
@@ -156,7 +161,7 @@ export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, 
         {!demoMode && <div className="exports"><button className="btn small" onClick={() => save('csv')}>Download CSV</button><button className="btn small" onClick={() => save('json')}>Download JSON</button></div>}
       </div>
       {problem && <p className="alarm" role="alert">{problem}</p>}
-      <Timeline incidents={all} chosen={chosen?.id} now={now} />
+      <Timeline incidents={all} releases={releases} chosen={chosen?.id} now={now} />
       <div className="split">
         <div>
           <h2>{plural(shown.length, 'incident')}</h2>
