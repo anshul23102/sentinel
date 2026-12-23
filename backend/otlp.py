@@ -1,8 +1,9 @@
 """Reads OpenTelemetry traces (OTLP over HTTP, JSON encoding).
 
 Any service already instrumented with OpenTelemetry can be monitored by adding
-one exporter to its collector. Only spans of kind SERVER are used: one per
-request a service answered, with its route, status and duration.
+one exporter to its collector. Spans of kind SERVER become monitored requests:
+one per request a service answered, with its route, status and duration. The
+others only show which request led to which.
 """
 import re
 
@@ -46,20 +47,38 @@ def _record(span: dict, service: str) -> dict | None:
             "error_message": str(message)[:500] if message and status >= 400 else None}
 
 
+def _items(parent, name) -> list[dict]:
+    found = parent.get(name) if isinstance(parent, dict) else None
+    return [x for x in found if isinstance(x, dict)] if isinstance(found, list) else []
+
+
+def _id(raw, digits: int) -> str | None:
+    return raw.lower() if isinstance(raw, str) and re.fullmatch(rf"[0-9a-fA-F]{{{digits}}}", raw) else None
+
+
+def read_links(payload) -> dict[str, dict[str, tuple[str | None, str | None]]]:
+    """-> {trace id: {span id: (parent span id, route if it answered a request)}}"""
+    traces: dict = {}
+    for resource in _items(payload, "resourceSpans"):
+        for scope in _items(resource, "scopeSpans"):
+            for span in _items(scope, "spans"):
+                trace, own = _id(span.get("traceId"), 32), _id(span.get("spanId"), 16)
+                if trace and own:
+                    route = _route(_attributes(span.get("attributes")).get("http.route")) if span.get("kind") in SERVER else None
+                    traces.setdefault(trace, {})[own] = (_id(span.get("parentSpanId"), 16), route)
+    return traces
+
+
 def read_traces(payload) -> tuple[list[dict], int]:
     """-> (request records, how many server spans could not be used)"""
     records, rejected = [], 0
 
-    def items(parent, name):
-        found = parent.get(name) if isinstance(parent, dict) else None
-        return [x for x in found if isinstance(x, dict)] if isinstance(found, list) else []
-
-    for resource in items(payload, "resourceSpans"):
+    for resource in _items(payload, "resourceSpans"):
         described = resource.get("resource")
         names = _attributes(described.get("attributes")) if isinstance(described, dict) else {}
         service = str(names.get("service.name") or "external")[:100]
-        for scope in items(resource, "scopeSpans"):
-            for span in items(scope, "spans"):
+        for scope in _items(resource, "scopeSpans"):
+            for span in _items(scope, "spans"):
                 if span.get("kind") not in SERVER:
                     continue
                 record = _record(span, service)
