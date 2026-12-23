@@ -28,6 +28,7 @@ from task_supervisor import TaskSupervisor, SupervisorConfig  # noqa: E402
 import blind_spots  # noqa: E402
 import calls  # noqa: E402
 import coverage  # noqa: E402
+import mutes  # noqa: E402
 import notify  # noqa: E402
 import releases  # noqa: E402
 import otlp  # noqa: E402
@@ -181,7 +182,8 @@ async def _detect_and_publish(sid: str, logs: list[dict]) -> list[dict]:
     new_anomalies = await process_log_batch(sid, logs, resolved)
     for ended in resolved:
         await manager.broadcast(sid, {"type": "resolved", "data": ended})
-    notify.resolved(sid, resolved)
+    notify.resolved(sid, await mutes.announced(sid, resolved))
+    await mutes.mark(sid, new_anomalies)
     for anomaly in new_anomalies:
         # Insert FIRST so anomaly has an ID before AI analysis references it
         anomaly_id     = await insert_anomaly(sid, anomaly)
@@ -256,7 +258,9 @@ async def periodic_scan(sid: str):
         for anomaly in found:
             _start_ai_analysis(sid, anomaly)
         notify.alerts(sid, found)
-        notify.resolved(sid, ended)
+        notify.resolved(sid, await mutes.announced(sid, ended))
+        if await mutes.expire(sid):
+            await manager.broadcast(sid, {"type": "mutes", "data": await mutes.overview(sid)})
         await _keep_traces(sid, [i for e in ended for i in e["ids"]])
         health = await get_health_snapshot(sid)
         await manager.broadcast(sid, {"type": "health", "data": health})
@@ -280,7 +284,7 @@ async def _refresh_coverage(sid: str):
         await manager.broadcast(sid, {"type": "coverage", "data": await coverage.overview(sid)})
         # Extra caution after an alert wears off by itself, and once a day per
         # endpoint is enough for the rest: quiet nights come round every night.
-        if lost and lost["why"]["cause"] != "recent_alerts" and await state.claim(sid, f"blind:{lost['endpoint']}", ttl=86400):
+        if lost and lost["why"]["cause"] != "recent_alerts" and await mutes.not_muted(sid, lost["endpoint"]) and await state.claim(sid, f"blind:{lost['endpoint']}", ttl=86400):
             notify.send(sid, "coverage", [coverage.describe_gaps(lost)], [lost])
     except Exception as exc:
         print(f"[coverage] {sid}: {type(exc).__name__}: {exc}", flush=True)
@@ -441,6 +445,33 @@ async def report_release(req: ReleaseRequest, sid: str = Depends(get_session_id)
     # An empty list tells the caller that the name matches no monitored service.
     return {"recorded": release is not None, "release": release, "endpoints": sorted(reached)}
 
+MAX_ENDPOINTS_PER_SESSION  = 100          # distinct endpoints a session may ever track
+
+class MuteRequest(BaseModel):
+    endpoints: Optional[list[str]] = Field(None, min_length=1, max_length=MAX_ENDPOINTS_PER_SESSION)
+    minutes: int = Field(..., ge=0, le=mutes.MAX_MINUTES)
+
+@app.get("/api/mutes", dependencies=[Depends(rate_limit("mutes-get", limit=60, window_seconds=60))])
+async def list_mutes(sid: str = Depends(get_session_id)):
+    return await mutes.overview(sid)
+
+@app.post("/api/mutes", dependencies=[Depends(rate_limit("mutes", limit=30, window_seconds=60)), Depends(require_api_key)])
+async def set_mute(req: MuteRequest, sid: str = Depends(get_session_id)):
+    """Hold back the messages about these endpoints, or about everything if
+    none are named, for so many minutes. 0 ends a mute. Muting again replaces
+    the end. Incidents are detected, stored and shown as always."""
+    if not notify.sends(sid):
+        raise HTTPException(409, "This session sends no alerts, so there is nothing to mute.")
+    if req.minutes == 0:
+        await mutes.end(sid, req.endpoints)
+    else:
+        if unknown := set(req.endpoints or []) - set(await state.get_known_endpoints(sid)):
+            raise HTTPException(404, f"Sentinel has not seen {', '.join(sorted(unknown))[:300]}")
+        await mutes.start(sid, req.endpoints, req.minutes)
+    current = await mutes.overview(sid)
+    await manager.broadcast(sid, {"type": "mutes", "data": current})
+    return current
+
 class RehearseRequest(BaseModel):
     endpoint: str = Field(..., max_length=200)
     fault: Literal["slowdown", "hanging", "errors", "silence"]
@@ -568,7 +599,6 @@ async def export_incidents(format: str = "csv", limit: int = 1000, sid: str = De
 MAX_INGEST_BODY_BYTES      = 256 * 1024   # hard cap on one request body
 MAX_INGEST_BATCH           = 500          # log records per request
 MAX_INGEST_ENDPOINTS_BATCH = 50           # distinct endpoints per request
-MAX_ENDPOINTS_PER_SESSION  = 100          # distinct endpoints a session may ever track
 _HTTP_METHODS = r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$"
 
 class IngestLog(BaseModel):
@@ -729,6 +759,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         await ws.send_json({"type": "coverage",        "data": await coverage.overview(sid)})
         await ws.send_json({"type": "calls",           "data": await calls.known(sid)})
         await ws.send_json({"type": "releases",        "data": await get_releases(sid)})
+        await ws.send_json({"type": "mutes",           "data": await mutes.overview(sid)})
         await ws.send_json({"type": "init_anomalies",  "data": recent_anomalies})
         await ws.send_json({"type": "scenario_change", "data": {"scenario": await get_current_scenario(sid)}})
         while True:

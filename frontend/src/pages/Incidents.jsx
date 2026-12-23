@@ -1,3 +1,4 @@
+import Mute from '../components/Mute'
 import { useEffect, useState } from 'react'
 import { Strips } from '../components/Charts'
 import Markdown from '../components/Markdown'
@@ -86,14 +87,15 @@ function Before({ a, all, now }) {
   )
 }
 
-function Detail({ a, all, analysis, now, ask, getTrace }) {
+function Detail({ a, all, analysis, now, ask, getTrace, mutes, setMute }) {
   const open = isOpen(a), group = a.anomaly_type === 'cascade_failure'
   const fresh = now - toDate(a.detected_at) < 60_000
   const question = `What caused this incident, and what should I check first? ${incidentTitle(a)}, noticed at ${clock(a.detected_at)}. ${a.description}`
   return (
     <article className="incident">
       <h1 className={open ? 'alarm' : ''}>{incidentTitle(a)}.</h1>
-      <p className="lede">{open ? `Going on for ${duration(lasted(a, now))}.` : `Over. It lasted ${duration(lasted(a, now))}.`} {a.severity === 'critical' ? 'Critical.' : 'A warning.'}</p>
+      <p className="lede">{open ? `Going on for ${duration(lasted(a, now))}.` : `Over. It lasted ${duration(lasted(a, now))}.`} {a.severity === 'critical' ? 'Critical.' : 'A warning.'}{a.muted != null && ' Noticed while alerts were muted.'}</p>
+      {open && <Mute mutes={mutes} setMute={setMute} endpoints={a.affected_endpoints ?? [a.endpoint]} />}
       <dl className="moments">
         {a.release && <div><dt>{sentence(releaseName(a.release))} released</dt><dd>{clock(a.release.released_at)}</dd></div>}
         {a.started_seconds_ago != null && <div><dt>Began about</dt><dd>{clock(toDate(a.detected_at) - a.started_seconds_ago * 1000)}</dd></div>}
@@ -127,7 +129,7 @@ function Detail({ a, all, analysis, now, ask, getTrace }) {
   )
 }
 
-export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, demoMode, externalSession, releases }) {
+export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, demoMode, externalSession, releases, mutes, setMute }) {
   const now = useNow()
   const [state, setState] = useState('all')
   const [kind, setKind] = useState('')
@@ -146,7 +148,8 @@ export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, 
   if (!all.length) return (
     <div className="page"><div className="headline"><h1>No incidents.</h1>
       <p className="lede">When something breaks, it appears here with when it began, what was measured and what to check.</p>
-      {!externalSession && <p className="actions"><a className="btn primary" href={href('now')}>Break something to see one</a></p>}</div></div>
+      {!externalSession && <p className="actions"><a className="btn primary" href={href('now')}>Break something to see one</a></p>}
+      <Mute mutes={mutes} setMute={setMute} /></div></div>
   )
   return (
     <div className="page incidents">
@@ -158,6 +161,7 @@ export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, 
         <select className="field" aria-label="Kind of incident" value={kind} onChange={e => setKind(e.target.value)}>
           <option value="">Every kind</option>{Object.entries(KINDS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
         </select>
+        <Mute mutes={mutes} setMute={setMute} />
         {!demoMode && <div className="exports"><button className="btn small" onClick={() => save('csv')}>Download CSV</button><button className="btn small" onClick={() => save('json')}>Download JSON</button></div>}
       </div>
       {problem && <p className="alarm" role="alert">{problem}</p>}
@@ -172,7 +176,7 @@ export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, 
           ))}</ul>
           {!shown.length && <p className="empty-note">None match these filters.</p>}
         </div>
-        {chosen && <Detail key={chosen.id} a={chosen} all={all} getTrace={getTrace} analysis={aiAnalyses?.[chosen.id]} now={now} ask={ask} />}
+        {chosen && <Detail key={chosen.id} a={chosen} all={all} getTrace={getTrace} analysis={aiAnalyses?.[chosen.id]} now={now} ask={ask} mutes={mutes} setMute={setMute} />}
       </div>
     </div>
   )

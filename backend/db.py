@@ -107,6 +107,14 @@ async def _create_schema(conn) -> None:
             version TEXT NOT NULL
         )
     """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS mutes (
+            session_id TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            until TEXT NOT NULL,
+            PRIMARY KEY (session_id, endpoint)
+        )
+    """)
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_releases_sid ON releases(session_id, released_at)")
     # Migration for pre-existing installs: add session_id to tables that
     # predate multi-tenancy, backfilling old rows into one 'legacy' bucket.
@@ -164,7 +172,7 @@ async def bulk_insert_logs(session_id: str, logs: list[dict]):
         ])
 
 # What an incident carries beyond its own columns, kept so it reads the same after a reload.
-DETAIL_KEYS = ("affected_endpoints", "origin", "accounts_for", "release", "started_seconds_ago")
+DETAIL_KEYS = ("affected_endpoints", "origin", "accounts_for", "release", "started_seconds_ago", "muted")
 
 async def insert_anomaly(session_id: str, anomaly: dict) -> int:
     async with _pool.acquire() as conn:
@@ -210,6 +218,41 @@ async def get_services(session_id: str) -> dict[str, set[str]]:
     for r in rows:
         found.setdefault(r["service"], set()).add(r["endpoint"])
     return found
+
+async def set_mutes(session_id: str, endpoints: list[str], until: str) -> None:
+    async with _pool.acquire() as conn:
+        await conn.executemany("""INSERT INTO mutes (session_id, endpoint, until) VALUES ($1, $2, $3)
+                                  ON CONFLICT (session_id, endpoint) DO UPDATE SET until = EXCLUDED.until""",
+                               [(session_id, endpoint, until) for endpoint in endpoints])
+
+async def get_mutes(session_id: str, now: str) -> dict[str, str]:
+    """{endpoint: until} of the mutes still running"""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT endpoint, until FROM mutes WHERE session_id = $1 AND until > $2", session_id, now)
+        return {r["endpoint"]: r["until"] for r in rows}
+
+async def remove_mutes(session_id: str, endpoints: list[str] | None = None, until: str = "") -> list[str]:
+    """Remove the mutes of these endpoints, or those that ended by `until`. Each is returned to one caller only."""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("DELETE FROM mutes WHERE session_id = $1 AND (endpoint = ANY($2) OR until <= $3) RETURNING endpoint",
+                                session_id, endpoints or [], until)
+        return [r["endpoint"] for r in rows]
+
+async def get_open_anomalies(session_id: str) -> list[dict]:
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM anomalies WHERE session_id = $1 AND resolved_at IS NULL ORDER BY id DESC LIMIT 100", session_id)
+        return [_incident(r) for r in rows]
+
+async def get_unannounced(session_id: str, ids: list[int]) -> set[int]:
+    """Those of these incidents nobody was sent a message about"""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id FROM anomalies WHERE session_id = $1 AND id = ANY($2) AND details @> '{\"muted\": true}'", session_id, ids)
+        return {r["id"] for r in rows}
+
+async def mark_announced(session_id: str, ids: list[int]) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute("""UPDATE anomalies SET details = details || '{"muted": false}'
+                              WHERE session_id = $1 AND id = ANY($2) AND details @> '{"muted": true}'""", session_id, ids)
 
 async def save_analysis(session_id: str, anomaly_id: int, analysis: dict) -> None:
     async with _pool.acquire() as conn:
@@ -381,5 +424,6 @@ async def delete_session_data(session_id: str):
         await conn.execute("DELETE FROM logs WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM anomalies WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM releases WHERE session_id = $1", session_id)
+        await conn.execute("DELETE FROM mutes WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1", session_id)
         await conn.execute("DELETE FROM learned_models WHERE session_id = $1", session_id)

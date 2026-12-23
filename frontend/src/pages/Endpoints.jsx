@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Spark } from '../components/Charts'
 import Requests from '../components/Requests'
 import DependencyMap from '../components/DependencyMap'
+import Mute from '../components/Mute'
 import { Icon } from '../components/Marks'
 import { FAULTS, reason } from '../lib/faults'
 import { ABOUT } from '../lib/shop'
@@ -24,7 +25,7 @@ function Speed({ h }) {
   )
 }
 
-function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, external, ask, calls }) {
+function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, external, ask, calls, mutes, setMute }) {
   const row = coverage?.endpoints?.find(r => r.endpoint === ep)
   const incidents = anomalies.filter(a => a.endpoint === ep || a.affected_endpoints?.includes(ep)).sort(byImportance)
   const needs = calls.filter(c => c[0] === ep), feeds = calls.filter(c => c[1] === ep)
@@ -36,7 +37,7 @@ function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, externa
       <div className="headline">
         <h1 className={bad ? 'alarm' : ''}>{sentence(shortName(ep))}: {condition(h).toLowerCase()}</h1>
         <p className="lede">{(!external && ABOUT[ep]) ? `${ABOUT[ep]}. ` : ''}Answers in {ms(h.avg_latency_ms)}{h.normal_p50_ms ? `, usually ${ms(h.normal_p50_ms)}` : ''}.</p>
-        <p className="actions"><button className="btn" onClick={() => ask(bad ? `Why is ${ep} in trouble?` : `How healthy is ${ep}, and what could we miss there?`)}>Ask about it</button></p>
+        <p className="actions"><button className="btn" onClick={() => ask(bad ? `Why is ${ep} in trouble?` : `How healthy is ${ep}, and what could we miss there?`)}>Ask about it</button><Mute mutes={mutes} setMute={setMute} endpoints={[ep]} /></p>
       </div>
       <div className="two">
         <section>

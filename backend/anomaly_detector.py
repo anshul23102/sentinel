@@ -20,6 +20,7 @@ from redis.exceptions import LockError
 from sklearn.ensemble import IsolationForest
 
 import calls
+import mutes
 import releases
 import state
 from config import (
@@ -343,6 +344,7 @@ async def run_anomaly_scan(sid: str, broadcast_fn, watching_since: float = 0.0) 
     cascade = await _cascade(sid, incidents, len(detectors), broadcast_fn)
     if cascade:
         found.append(cascade)
+    await mutes.mark(sid, found)
     for anomaly in found:
         anomaly["id"] = await insert_anomaly(sid, anomaly)
         await broadcast_fn({"type": "anomaly", "data": anomaly})

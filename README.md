@@ -248,6 +248,23 @@ Rules, all enforced server side:
 - Rate limited to 60 requests per minute per client IP, except for registered sessions. With `REQUIRE_API_KEY=true`, an `X-API-Key` header is also required.
 - Detection works best when you send roughly one batch per second, since each batch is scored against the history before it.
 
+### Muting alerts
+
+For planned work, or a problem you already know about, mute the messages from an endpoint page, an incident or the Incidents page: for one endpoint or for everything, from an hour to a week. The same works from a script, for example at the start of a maintenance job:
+
+```bash
+curl -X POST https://your-sentinel-host/api/mutes \
+  -H "Content-Type: application/json" \
+  -H "X-Session-Id: live-shop" -H "X-Session-Key: your-key" \
+  -d '{"endpoints": ["/seats"], "minutes": 60}'
+```
+
+Leave `endpoints` out to mute everything, and send `"minutes": 0` to end a mute early.
+
+- Incidents are still detected, stored and shown, and every page says that alerts are muted.
+- **A mute always ends**, and whatever is still open then is sent. A recovery is sent if its incident was.
+- When several endpoints fail together, the alert is only held back if all of them are muted.
+
 ---
 
 ## Failure Simulation
@@ -391,6 +408,8 @@ All routes are session scoped through the `X-Session-Id` header (letters, digits
 | `GET /api/calls` | Which endpoint calls which, read from traces | 60 per minute |
 | `GET /api/releases` | Recent releases | 60 per minute |
 | `POST /api/releases` | Report that a version is going out now | 30 per minute |
+| `GET /api/mutes` | What is muted, and until when | 60 per minute |
+| `POST /api/mutes` | Mute alerts for some minutes, or end a mute | 30 per minute |
 | `GET /api/coverage` | Blind spots of every endpoint | 60 per minute |
 | `POST /api/rehearse` | Ask whether one failure would be caught | 30 per minute |
 | `POST /api/ingest` | Send real request logs | 60 per minute, none for registered sessions |
@@ -465,7 +484,7 @@ Stated plainly, because they shape how to read the results.
 - **The traffic layer needs two days** of real history (6 minutes in the demo, whose day lasts 3 minutes).
 - **The demo data is synthetic**, and the simulated failures are easier to find than real ones.
 - **Only registered sessions are private.** For any other, the session id is an identifier, not a credential. Treat it like an unlisted URL.
-- **There is one key per session**, no user accounts, roles, single sign-on or audit trail, and no way yet to acknowledge or mute an alert.
+- **There is one key per session**, no user accounts, roles, single sign-on or audit trail, so Sentinel cannot say who muted an alert.
 - **Nothing watches Sentinel itself.** Point an uptime check at `/readyz`.
 - **Workers share Redis and Postgres.** Set `WEB_CONCURRENCY` to run several; detection for a session runs on one worker at a time and events reach every worker. Redis and Postgres themselves are single instances here.
 - **Fixed-window rate limiting** can admit up to roughly twice the limit across a window boundary.
@@ -485,6 +504,7 @@ sentinel/
 |   +-- blind_spots.py       # Rehearses failures on a copy of a detector: what would be missed (pure math)
 |   +-- coverage.py          # Keeps the blind-spot reports current, in one low-priority process
 |   +-- notify.py            # Webhook alerts with retries and signatures
+|   +-- mutes.py             # Holds back alerts for a while, and sends what is still open afterwards
 |   +-- otlp.py              # OpenTelemetry trace reader
 |   +-- metric_detector.py   # Daily profile detector, used for traffic volume (pure math)
 |   +-- seasonal.py          # Holt forecast

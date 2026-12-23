@@ -43,7 +43,8 @@ def _plain(text: str) -> str:
 
 
 def _request(url: str, sid: str, kind: str, lines: list[str], details: list[dict]) -> tuple[bytes, dict]:
-    title = {"alert": "Sentinel alert", "resolved": "Sentinel: resolved", "coverage": "Sentinel: new blind spot"}[kind]
+    title = {"alert": "Sentinel alert", "resolved": "Sentinel: resolved", "coverage": "Sentinel: new blind spot",
+             "still_open": "Sentinel: no longer muted, and still going on"}[kind]
     text = f"{title} ({sid})\n" + "\n".join(lines[:10]) + (f"\nand {len(lines) - 10} more" if len(lines) > 10 else "")
     host = urlsplit(url).hostname
     if host == "hooks.slack.com":
@@ -81,9 +82,14 @@ async def _deliver(url: str, raw: bytes, headers: dict, pause: float = 1.0) -> b
     return False
 
 
+def sends(sid: str) -> bool:
+    """Does this session send messages at all?"""
+    return bool(WEBHOOK_URL) and is_registered(sid)
+
+
 def send(sid: str, kind: str, lines: list[str], details: list[dict]) -> None:
     """Queue one message. Never blocks and never raises into detection."""
-    if not WEBHOOK_URL or not lines or not is_registered(sid):
+    if not lines or not sends(sid):
         return
     task = asyncio.create_task(_deliver(WEBHOOK_URL, *_request(WEBHOOK_URL, sid, kind, lines, details)))
     _tasks.add(task)
@@ -91,7 +97,14 @@ def send(sid: str, kind: str, lines: list[str], details: list[dict]) -> None:
 
 
 def alerts(sid: str, anomalies: list[dict]) -> None:
+    """New incidents, except those that began while alerts were muted (mutes.py)."""
+    anomalies = [a for a in anomalies if not a.get("muted")]
     send(sid, "alert", [f"[{a['severity']}] {a['endpoint']}: {a['description']}" for a in anomalies], anomalies)
+
+
+def still_open(sid: str, anomalies: list[dict]) -> None:
+    send(sid, "still_open", [f"[{a['severity']}] {a['endpoint']}: noticed at {a['detected_at'].replace('T', ' ')} UTC. At that time: {a['description']}"
+                             for a in anomalies], anomalies)
 
 
 def resolved(sid: str, ended: list[dict]) -> None:
