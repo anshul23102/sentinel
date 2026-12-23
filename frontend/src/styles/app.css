@@ -50,6 +50,7 @@ kbd { font: inherit; font-weight: 700; padding: 0 0.35rem; border-radius: 4px; b
 .empty-note { color: var(--soft); padding: 0.75rem 0; }
 .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 2rem; max-width: 84rem; margin: 0 auto; padding: 1.5rem 2rem 2.5rem; border-top: 1.5px solid var(--line); }
 .backlink { display: inline-flex; align-items: center; gap: 0.3rem; justify-self: start; margin-bottom: -2rem; font-weight: 650; text-decoration: none; }
+.mute { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
 .toolbar .field { width: auto; min-width: 13rem; }
 .exports { margin-left: auto; display: flex; gap: 0.5rem; }

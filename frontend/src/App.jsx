@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SESSION_ID, leaveSession, useWebSocket } from './hooks/useWebSocket'
 import { useChat } from './hooks/useChat'
 import { useRoute, go, href } from './lib/route'
-import { byImportance, condition, incidentTitle, isOpen, shortName } from './lib/format'
+import { byImportance, condition, incidentTitle, isOpen, list, shortName } from './lib/format'
 import { DRILLS } from './lib/shop'
 import { Finder, Notice, PAGES, PALETTES, TopBar } from './components/Shell'
+import { untilWhen } from './components/Mute'
 import { setTab } from './components/Marks'
 import Landing from './pages/Landing'
 import Now from './pages/Now'
@@ -43,6 +44,24 @@ function useTour(inject) {
   }, [inject, stop])
   useEffect(() => () => clearTimeout(timer.current), [])
   return { on, start, stop }
+}
+
+/** Muting must never be forgotten, so it is said on every page. */
+function Muted({ mutes, setMute }) {
+  const [failed, setFailed] = useState(false)
+  if (!mutes.length) return null
+  const all = mutes.find(m => !m.endpoint), named = mutes.filter(m => m.endpoint)
+  const end = async () => {
+    try { if (all) await setMute(null, 0); if (named.length) await setMute(named.map(m => m.endpoint), 0); setFailed(false) } catch { setFailed(true) }
+  }
+  return (
+    <Notice action={mutes.length > 1 ? 'Unmute all' : 'Unmute'} onAction={end}>
+      {all ? `All alerts are muted until ${untilWhen(all.until)}.`
+        : named.length < 4 ? `Alerts are muted for ${named.every(m => untilWhen(m.until) === untilWhen(named[0].until)) ? `${list(named.map(m => shortName(m.endpoint)))} until ${untilWhen(named[0].until)}`
+          : list(named.map(m => `${shortName(m.endpoint)} until ${untilWhen(m.until)}`))}.`
+        : `Alerts are muted for ${named.length} endpoints, the first until ${untilWhen(named.map(m => m.until).sort()[0])}.`} {failed ? 'They could not be unmuted. Try again.' : 'Incidents still appear here.'}
+    </Notice>
+  )
 }
 
 export default function App() {
@@ -109,6 +128,7 @@ export default function App() {
               external={externalSession} connected={ws.connected && !ws.demoMode} onSearch={() => setFinding(true)} />
       {ws.denied ? null : ws.demoMode ? <Notice>The Sentinel server is not answering, so these are made-up readings. It keeps trying to reconnect.</Notice>
         : !ws.connected && Object.keys(health).length > 0 ? <Notice>Connection lost. The page shows the last readings and is reconnecting.</Notice> : null}
+      <Muted mutes={ws.mutes.mutes} setMute={ws.setMute} />
       {worst && current !== 'now' && current !== 'incidents' && (
         <Notice kind="bad" action="See what happened" onAction={() => go('incidents', worst.id)}>{incidentTitle(worst)}{incidents.length > 1 && `, and ${incidents.length - 1} more open`}.</Notice>
       )}

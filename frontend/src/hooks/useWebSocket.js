@@ -91,6 +91,7 @@ export function useWebSocket() {
   const [healthHistory,   setHealthHistory]   = useState([])
   const [anomalies,       setAnomalies]       = useState([])
   const [coverage,        setCoverage]        = useState(null)
+  const [mutes,           setMutes]           = useState({ alerts: false, mutes: [] })
   const [releases,        setReleases]        = useState([])
   const [tracedCalls,     setTracedCalls]     = useState([])
   const [aiAnalyses,      setAiAnalyses]      = useState({})
@@ -294,6 +295,10 @@ export function useWebSocket() {
             setCoverage(msg.data)
             break
 
+          case 'mutes':
+            setMutes(msg.data)
+            break
+
           case 'releases':
             setReleases(msg.data)
             break
@@ -399,6 +404,17 @@ export function useWebSocket() {
     setCurrentScenario(scenario)
   }, [])
 
+  /** Hold back messages about these endpoints (null: everything). 0 minutes ends it. */
+  const setMute = useCallback(async (endpoints, minutes) => {
+    const r = await fetch(`${API_URL}/api/mutes`, {
+      method:  'POST',
+      headers: sessionHeaders({ 'Content-Type': 'application/json' }),
+      body:    JSON.stringify({ endpoints, minutes }),
+    }).catch(() => null)
+    if (!r?.ok) throw new Error(`Alerts could not be ${minutes ? 'muted' : 'unmuted'}. Try again.`)
+    setMutes(await r.json())
+  }, [])
+
   // "If this happened right now, would we know?"
   const rehearse = useCallback(async (endpoint, fault, size) => {
     if (isMock.current) {
@@ -447,7 +463,7 @@ export function useWebSocket() {
   }, [])
 
   return {
-    connected, denied, releases, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
+    connected, denied, releases, mutes, setMute, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
     // Who calls whom: read from traces, or known in advance for the practice shop.
