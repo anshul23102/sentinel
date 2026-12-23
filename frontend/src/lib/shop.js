@@ -26,24 +26,3 @@ export const DRILLS = {
   rate_limit_cascade: { name: 'Login provider turns us away',     hits: 'Login and profile' },
   network_partition:  { name: 'Warehouse cannot be reached',      hits: 'Checkout and inventory' },
 }
-
-// Where each one sits on the map: how far along the chain of calls, and how
-// far across it. Whatever is needed most is at the end.
-export const PLACES = {
-  '/api/orders': [0, 0.5],
-  '/api/checkout': [1, 0.5],
-  '/api/search': [2, 0], '/api/cart': [2, 0.24], '/api/inventory': [2, 0.48], '/api/users/profile': [2, 1],
-  '/api/products': [3, 0.24], '/api/auth/login': [3, 0.94],
-}
-
-/** Everything `ep` leans on, or everything that leans on it, near or far. */
-function follow(ep, from, to) {
-  const found = new Set(), queue = [ep]
-  while (queue.length) {
-    const here = queue.shift()
-    for (const call of CALLS) if (call[from] === here && !found.has(call[to])) { found.add(call[to]); queue.push(call[to]) }
-  }
-  return [...found]
-}
-export const needsOf = ep => follow(ep, 0, 1)
-export const neededBy = ep => follow(ep, 1, 0)

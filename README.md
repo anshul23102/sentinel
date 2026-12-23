@@ -201,7 +201,7 @@ exporters:
       X-Session-Key: your-key
 ```
 
-Server spans with `http.route` and a status code become monitored requests. Send unsampled traces, or traces sampled at random: tail sampling that keeps only slow or failed requests would distort what is normal.
+Server spans with `http.route` and a status code become monitored requests. The spans in between show which endpoint called which, so **the dependency map draws itself**, even when each service exports its own part of a trace. That needs trace context to be passed along between services, which OpenTelemetry's HTTP instrumentation does, and the client spans to be exported too. The parts of a trace have two minutes to arrive, and a connection not used for a week is forgotten. Send unsampled traces, or traces sampled at random: tail sampling that keeps only slow or failed requests would distort what is normal.
 
 ### 2b. Or send request logs
 
@@ -250,7 +250,7 @@ The interface is drawn like a lighthouse on a sea chart, because that is what Se
 - **Rewind** the last five minutes: the headline, the disc, the endpoints and the charts all show the moment you pick. The server rebuilds it from the stored requests (`GET /api/replay`), so it works right after the page opens.
 - **Drills** break the practice shop and time how long Sentinel takes to notice.
 - **Endpoints** puts every endpoint on one scale: its speed compared with its own usual speed.
-- **What depends on what** maps which endpoint calls which. Point at one to see everything that would go down with it. During an incident the map marks where it started and what is next in line. It is drawn for the practice shop only, because Sentinel does not yet read calls between services from real traces.
+- **What depends on what** maps which endpoint calls which. Point at one to see everything that would go down with it. During an incident the map marks where it started and what is next in line. For your own services the map draws itself from OpenTelemetry traces.
 - **Blind spots** answers "if this broke, would we know?" and shows the smallest failure each endpoint would report, and why.
 - **Incidents** shows when each one began, was noticed and recovered, with the measurements around it. Those are stored with the incident, so they are still there after the requests are pruned. CSV and JSON export.
 - **Ask** is a streaming assistant that is given the live state.
@@ -367,6 +367,7 @@ All routes are session scoped through the `X-Session-Id` header (letters, digits
 | `GET /api/incidents/export` | CSV or JSON export of anomalies | 10 per minute |
 | `GET /api/replay?minutes=5` | Health of every endpoint at each moment of the last minutes | 20 per minute |
 | `GET /api/incidents/{id}/trace` | Measurements around one incident | 60 per minute |
+| `GET /api/calls` | Which endpoint calls which, read from traces | 60 per minute |
 | `GET /api/coverage` | Blind spots of every endpoint | 60 per minute |
 | `POST /api/rehearse` | Ask whether one failure would be caught | 30 per minute |
 | `POST /api/ingest` | Send real request logs | 60 per minute, none for registered sessions |
@@ -468,6 +469,7 @@ sentinel/
 |   +-- log_generator.py     # Traffic simulator and the 5 failure scenarios
 |   +-- state.py             # Redis: windows, learned models, locks and leases, event relay
 |   +-- db.py                # PostgreSQL via asyncpg: logs, anomalies, seasonal buckets, pruning
+|   +-- calls.py             # Which endpoint calls which, joined from parts of traces
 |   +-- replay.py            # Rewinding the last minutes, measurements kept with incidents
 |   +-- ai_agent.py          # Groq integration: analysis, streaming chat, incident reports
 |   +-- prompt_guard.py      # Heuristic prompt-injection detection and input wrapping

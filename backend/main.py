@@ -26,6 +26,7 @@ from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_repor
 from ratelimit import rate_limit, require_api_key  # noqa: E402
 from task_supervisor import TaskSupervisor, SupervisorConfig  # noqa: E402
 import blind_spots  # noqa: E402
+import calls  # noqa: E402
 import coverage  # noqa: E402
 import notify  # noqa: E402
 import otlp  # noqa: E402
@@ -408,6 +409,11 @@ async def get_trace(incident_id: int = Path(..., ge=1, le=2**63 - 1), sid: str =
 async def get_scenario(sid: str = Depends(get_session_id)):
     return {"current": await get_current_scenario(sid), "available": list(SCENARIOS.keys())}
 
+@app.get("/api/calls", dependencies=[Depends(rate_limit("calls", limit=60, window_seconds=60))])
+async def get_calls(sid: str = Depends(get_session_id)):
+    """Which endpoint calls which, as [caller, called] pairs read from traces."""
+    return await calls.known(sid)
+
 @app.get("/api/coverage", dependencies=[Depends(rate_limit("coverage", limit=60, window_seconds=60))])
 async def get_coverage(sid: str = Depends(get_session_id)):
     """What would be missed right now, per endpoint."""
@@ -642,6 +648,10 @@ async def ingest_traces(request: Request, sid: str = Depends(get_session_id)):
     rejected += len(records) - len(usable)
     if usable:
         await _store_and_detect(sid, usable, "otlp")
+    # Also for a batch without a single request in it: the outgoing half of a
+    # call often arrives on its own.
+    if await calls.learn(sid, otlp.read_links(payload), allowed):
+        await manager.broadcast(sid, {"type": "calls", "data": await calls.known(sid)})
     if not rejected:
         return {}
     return {"partialSuccess": {"rejectedSpans": str(rejected), "errorMessage":
@@ -686,6 +696,7 @@ async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
         await ws.send_json({"type": "session",          "data": {"session_id": sid}})
         await ws.send_json({"type": "health",          "data": health})
         await ws.send_json({"type": "coverage",        "data": await coverage.overview(sid)})
+        await ws.send_json({"type": "calls",           "data": await calls.known(sid)})
         await ws.send_json({"type": "init_anomalies",  "data": recent_anomalies})
         await ws.send_json({"type": "scenario_change", "data": {"scenario": await get_current_scenario(sid)}})
         while True:

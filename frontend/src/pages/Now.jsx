@@ -3,7 +3,7 @@ import LightDisc, { DiscKey } from '../components/LightDisc'
 import { Spark, Strips } from '../components/Charts'
 import Replay from '../components/Replay'
 import Requests from '../components/Requests'
-import { CALLS, DRILLS, SHOP } from '../lib/shop'
+import { DRILLS, SHOP } from '../lib/shop'
 import { FAULTS } from '../lib/faults'
 import { go, href } from '../lib/route'
 import { asOf, byImportance, condition, duration, incidentTitle, isOpen, lasted, list, ms, plural, sentence, shortName, toDate } from '../lib/format'
@@ -90,7 +90,7 @@ function Reading({ row, coverage }) {
   )
 }
 
-export default function Now({ health: latest, healthHistory, coverage: seen, anomalies, timeseries, recentLogs, drill, records, injectScenario, tour, externalSession, connected }) {
+export default function Now({ health: latest, healthHistory, coverage: seen, anomalies, timeseries, recentLogs, drill, records, injectScenario, tour, externalSession, connected, calls }) {
   const clockNow = useNow()
   const [pointed, setPointed] = useState(null)
   // Everything below describes one moment: now, or the one you rewound to.
@@ -131,10 +131,10 @@ export default function Now({ health: latest, healthHistory, coverage: seen, ano
             })}
           </ul>
           {rows.length > SHOWN && <p className="relation"><a href={href('endpoints')}>See all {rows.length} endpoints</a></p>}
-          {!externalSession && rows.length > 0 && <p className={`small soft relation ${pointed ? '' : 'hover-only'}`}>{pointed ? relation(pointed) : 'Point at an endpoint to see what it needs.'}</p>}
+          {calls.length > 0 && rows.length > 0 && <p className={`small soft relation ${pointed ? '' : 'hover-only'}`}>{pointed ? relation(calls, pointed) : 'Point at an endpoint to see what it needs.'}</p>}
         </div>
         <figure>
-          <LightDisc past={!!moment} coverage={coverage} health={health} calls={externalSession ? [] : CALLS} origin={origin} pointed={pointed} onPoint={setPointed} onPick={pick} />
+          <LightDisc past={!!moment} coverage={coverage} health={health} calls={calls} origin={origin} pointed={pointed} onPoint={setPointed} onPick={pick} />
           <figcaption>{pointed
             ? <div className="reading"><h3>{sentence(shortName(pointed))}</h3><Reading row={coverage?.endpoints?.find(e => e.endpoint === pointed)} coverage={coverage} /></div>
             : <><DiscKey /><p className="small">The further the light reaches, the smaller the failure Sentinel would notice.</p></>}</figcaption>
@@ -153,7 +153,7 @@ export default function Now({ health: latest, healthHistory, coverage: seen, ano
   )
 }
 
-function relation(ep) {
-  const needs = CALLS.filter(c => c[0] === ep).map(c => shortName(c[1])), feeds = CALLS.filter(c => c[1] === ep).map(c => shortName(c[0]))
+function relation(calls, ep) {
+  const needs = calls.filter(c => c[0] === ep).map(c => shortName(c[1])), feeds = calls.filter(c => c[1] === ep).map(c => shortName(c[0]))
   return [needs.length && `Needs ${list(needs)}.`, feeds.length && `Needed by ${list(feeds)}.`].filter(Boolean).join(' ') || 'Stands on its own.'
 }

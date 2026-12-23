@@ -4,6 +4,7 @@ import {
   generateAiAnalyses, generateTimeseriesPoint, generateInitialTimeseries,
   generateInitialHealthHistory, setMockScenario, mockAnswer, generateCoverage, mockRehearsal,
 } from './mockData'
+import { CALLS } from '../lib/shop'
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
 const API_URL = BACKEND
@@ -90,6 +91,7 @@ export function useWebSocket() {
   const [healthHistory,   setHealthHistory]   = useState([])
   const [anomalies,       setAnomalies]       = useState([])
   const [coverage,        setCoverage]        = useState(null)
+  const [tracedCalls,     setTracedCalls]     = useState([])
   const [aiAnalyses,      setAiAnalyses]      = useState({})
   const [timeseries,      setTimeseries]      = useState([])
   const [currentScenario, setCurrentScenario] = useState('normal')
@@ -290,6 +292,10 @@ export function useWebSocket() {
             setCoverage(msg.data)
             break
 
+          case 'calls':
+            setTracedCalls(msg.data)
+            break
+
           case 'init_anomalies':
             setAnomalies(msg.data)
             setAiAnalyses(prev => ({ ...Object.fromEntries(msg.data.filter(a => a.analysis).map(a => [a.id, a.analysis])), ...prev }))
@@ -433,6 +439,8 @@ export function useWebSocket() {
     connected, denied, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
+    // Who calls whom: read from traces, or known in advance for the practice shop.
+    calls: SESSION_ID.startsWith('live-') ? tracedCalls : CALLS,
     injectScenario, sendChat, getIncidentReport, getTrace, rehearse, records,
   }
 }

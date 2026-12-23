@@ -4,7 +4,7 @@ import Requests from '../components/Requests'
 import DependencyMap from '../components/DependencyMap'
 import { Icon } from '../components/Marks'
 import { FAULTS, reason } from '../lib/faults'
-import { ABOUT, CALLS } from '../lib/shop'
+import { ABOUT } from '../lib/shop'
 import { go, href } from '../lib/route'
 import { byImportance, condition, incidentTitle, isOpen, ms, percent, plural, sentence, shortName } from '../lib/format'
 
@@ -24,10 +24,10 @@ function Speed({ h }) {
   )
 }
 
-function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, external, ask }) {
+function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, external, ask, calls }) {
   const row = coverage?.endpoints?.find(r => r.endpoint === ep)
   const incidents = anomalies.filter(a => a.endpoint === ep || a.affected_endpoints?.includes(ep)).sort(byImportance)
-  const needs = external ? [] : CALLS.filter(c => c[0] === ep), feeds = external ? [] : CALLS.filter(c => c[1] === ep)
+  const needs = calls.filter(c => c[0] === ep), feeds = calls.filter(c => c[1] === ep)
   const links = pairs => pairs.map((e, i) => <span key={e}>{i > 0 && ', '}<a href={href('endpoints', e)}>{shortName(e)}</a></span>)
   const bad = h.status !== 'healthy'
   return (
@@ -78,7 +78,7 @@ function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, externa
 }
 
 export default function Endpoints(props) {
-  const { health, coverage, item, anomalies, externalSession } = props
+  const { health, coverage, item, anomalies, externalSession, calls } = props
   const [find, setFind] = useState('')
   const [sort, setSort] = useState('trouble')
   if (item && health[item]) return <Detail {...props} ep={item} h={health[item]} external={props.externalSession} />
@@ -99,7 +99,7 @@ export default function Endpoints(props) {
         <p className="lede">Each one is judged against its own usual speed, never against a fixed limit. The dot should sit inside its band.</p>
       </div>
       {item && <p role="status">There is no traffic for {item} right now.</p>}
-      {!externalSession && all.length > 0 && <DependencyMap health={health} origin={anomalies.filter(isOpen).sort(byImportance).find(a => a.origin)?.origin} />}
+      {all.length > 0 && <DependencyMap calls={calls} external={externalSession} health={health} origin={anomalies.filter(isOpen).sort(byImportance).find(a => a.origin)?.origin} />}
       <div className="toolbar">
         <input className="field" type="search" value={find} onChange={e => setFind(e.target.value)} placeholder="Find an endpoint" aria-label="Find an endpoint" />
         <div className="choice" role="group" aria-label="Sort by">
