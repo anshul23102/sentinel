@@ -5,6 +5,11 @@
 
 **Detects API failures, explains what broke, and tells you which failures it would miss.**
 
+### [Try it live](https://sentinel-monitor-vb1p.onrender.com)
+
+Give it about a minute to learn what normal looks like, then break something in the practice shop.<br>
+It runs on free hosting, so the first visit can take a little longer to connect.
+
 [![CI](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/anshul23102/sentinel/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
