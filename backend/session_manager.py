@@ -6,7 +6,9 @@ zero open connections for a while — a public demo link accumulates visitors
 who never come back, and their tasks/data shouldn't run and grow forever.
 """
 import asyncio
+import hmac
 import os
+import re
 import time
 
 IDLE_TIMEOUT = 300  # 5 min with zero WebSocket connections before reaping
@@ -27,6 +29,34 @@ MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "500"))
 # them is ever simulated. They exist to be fed through POST /api/ingest by an
 # actual service, so the synthetic traffic generator must never run for them.
 LIVE_SESSION_PREFIX = "live-"
+
+
+def _parse_live_keys(raw: str) -> dict[str, str]:
+    """"live-shop:secret,live-app:secret" -> {session id: key}. Refuses to start
+    on a mistake, because the alternative is a session that looks private."""
+    keys = {}
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        sid, _, key = item.partition(":")
+        if not re.fullmatch(r"live-[A-Za-z0-9_-]{1,123}", sid) or not re.fullmatch(r"[A-Za-z0-9_-]{16,200}", key):
+            raise ValueError("SENTINEL_LIVE_KEYS must look like live-name:key,live-other:key, with keys of at least "
+                             "16 letters, digits, _ or -")
+        keys[sid] = key
+    return keys
+
+
+# Sessions the operator has registered. They are private (every request needs the
+# key), watched around the clock with or without a viewer, and keep what they
+# have learned across restarts. Everything else stays an open, short-lived demo.
+LIVE_KEYS = _parse_live_keys(os.environ.get("SENTINEL_LIVE_KEYS", ""))
+
+
+def is_registered(sid: str) -> bool:
+    return sid in LIVE_KEYS
+
+
+def key_accepted(sid: str, supplied: str | None) -> bool:
+    """True for an open session, or for a registered one with the right key."""
+    return sid not in LIVE_KEYS or hmac.compare_digest((supplied or "").encode(), LIVE_KEYS[sid].encode())
 
 
 def is_live_session(sid: str) -> bool:
@@ -95,6 +125,8 @@ async def reaper_loop(cleanup_fn, poll_interval: float = 30) -> None:
         now = time.time()
         for sid in list(_sessions.keys()):
             entry = _sessions[sid]
+            if is_registered(sid):
+                continue    # silence from a real service is a finding, not a reason to stop watching
             if entry["connections"] == 0 and now - entry["last_active"] > IDLE_TIMEOUT:
                 for t in entry["tasks"]:
                     t.cancel()

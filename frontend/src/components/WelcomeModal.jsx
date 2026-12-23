@@ -9,7 +9,7 @@ const FEATURES = [
     ),
     color: '#22d3ee',
     title: 'Real-time detection',
-    desc: 'Z-score anomaly detection on a 60s sliding window at 30 req/s',
+    desc: 'Every endpoint is judged against its own learned normal',
   },
   {
     icon: (
@@ -29,8 +29,8 @@ const FEATURES = [
       </svg>
     ),
     color: '#34d399',
-    title: 'Service dependency graph',
-    desc: 'Live canvas graph shows cascade failure propagation paths',
+    title: 'Knows its own blind spots',
+    desc: 'Rehearses failures on a private copy and tells you what it would miss',
   },
   {
     icon: (

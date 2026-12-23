@@ -55,3 +55,25 @@ def test_state_round_trips_through_json():
     e = MetricDetector(PERIOD, json.loads(json.dumps(d.to_state())), counts=True, min_change=0.4)
     a, b = d.update(2 * PERIOD, 120), e.update(2 * PERIOD, 120)
     assert abs(a["z"] - b["z"]) < 0.01 and a["event"] == b["event"]
+
+
+def test_a_sudden_stop_on_the_first_day_is_reported_and_stays_open():
+    """Found by the blind-spot rehearsal: the last sample stood in for a missing
+    profile, so silence was "expected" one minute after it began."""
+    import random
+    for level in (5, 20, 60):
+        rng = random.Random(level)
+        detector = MetricDetector(1440, counts=True, min_change=0.4)
+        for i in range(200):
+            assert detector.update(i, max(0, round(rng.gauss(level, level ** 0.5))))["event"] is None
+        events = [detector.update(200 + i, 0)["event"] for i in range(60)]
+        assert "opened" in events[:5] and "resolved" not in events
+        assert "resolved" in [detector.update(260 + i, level)["event"] for i in range(20)]
+
+
+def test_an_endpoint_that_is_often_empty_is_not_called_silent():
+    import random
+    rng = random.Random(4)
+    detector = MetricDetector(1440, counts=True, min_change=0.4)
+    events = [detector.update(i, int(rng.random() < 0.3))["event"] for i in range(3000)]
+    assert events.count("opened") <= 1

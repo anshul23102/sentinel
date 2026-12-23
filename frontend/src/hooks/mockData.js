@@ -221,3 +221,34 @@ export function generateInitialHealthHistory(snapshots = 40) {
     return { ts, data: snap }
   })
 }
+
+// Blind spots, in the shape GET /api/coverage returns.
+const COVERAGE_SIZES = {
+  slowdown: [1.25, 1.5, 1.75, 2, 2.5, 3, 4, 6, 10],
+  hanging:  [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1],
+  errors:   [0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1],
+  silence:  [0.5, 0.6, 0.7, 0.8, 0.9, 1],
+}
+const mockLimits = quiet => ({
+  slowdown: { size: quiet ? 2.5 : 1.75, seconds: quiet ? 74 : 12 },
+  hanging:  { size: quiet ? 0.5 : 0.15, seconds: quiet ? 58 : 21 },
+  errors:   { size: quiet ? 0.2 : 0.1, seconds: quiet ? 41 : 25 },
+  silence:  { size: quiet ? 1 : 0.7, seconds: quiet ? 60 : 30 },
+})
+export function generateCoverage() {
+  const rows = ENDPOINTS.map(endpoint => {
+    const quiet = endpoint === '/api/users/profile'
+    return {
+      endpoint, status: quiet ? 'blind' : 'covered', smallest: mockLimits(quiet), gaps: quiet ? ['hanging', 'errors'] : [],
+      requests_per_minute: quiet ? 36 : 240, normal_p50_ms: 72, at: Date.now() / 1000,
+      ...(quiet ? { why: { cause: 'low_traffic', requests_per_minute: 36, needed_per_minute: 144 } } : {}),
+    }
+  }).sort((a, b) => b.gaps.length - a.gaps.length)
+  return { endpoints: rows, totals: { blind: 1, alerting: 0, learning: 0, covered: rows.length - 1 }, sizes: COVERAGE_SIZES,
+           expected: { slowdown: 3, hanging: 0.2, errors: 0.1, silence: 1 }, within_seconds: 300 }
+}
+export function mockRehearsal(endpoint, fault, size) {
+  const limit = mockLimits(endpoint === '/api/users/profile')[fault]
+  const caught = size >= limit.size
+  return { status: 'ok', caught, share: caught ? 1 : 0, seconds: caught ? Math.max(3, Math.round(limit.seconds * limit.size / size)) : null }
+}

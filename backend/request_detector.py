@@ -76,6 +76,7 @@ DEFAULTS = {
 
 SIGNALS = ("latency_shift", "latency_tail", "errors", "error_burst")
 LIMIT = "failure_limit"
+HELD = ("latency_tail", "errors", "error_burst")    # signals whose wander is learned with a delay
 
 
 def bucket_of(latency_ms: float) -> int:
@@ -160,6 +161,7 @@ class RequestDetector:
         # wander: per signal [blocks seen, mean rate, between-block variance]
         self.wander = {k: list(s.get("wander", {}).get(k, [0, 0.0, 0.0])) for k in SIGNALS}
         self.block = s.get("block") or [0, 0, {k: 0 for k in SIGNALS}]   # ticks, requests, hits
+        self.held = list(s.get("held", []))     # finished blocks in quarantine: [requests, hits]
 
     def to_state(self) -> dict:
         tail = max(self.pending, self.recent, key=len)
@@ -174,7 +176,7 @@ class RequestDetector:
             "score": {k: round(v, 3) for k, v in self.score.items()},
             "onset": self.onset, "active": self.active,
             "wander": {k: [v[0], round(v[1], 5), round(v[2], 7)] for k, v in self.wander.items()},
-            "block": self.block,
+            "block": self.block, "held": self.held,
         }
 
     # baseline -------------------------------------------------------------
@@ -232,7 +234,21 @@ class RequestDetector:
             self.block = [ticks, reqs, hits]
             return
         self.block = [0, 0, {k: 0 for k in SIGNALS}]
-        for sig in SIGNALS:
+        # Typical response times really do wander within seconds, so that is
+        # learned at once. Errors and hanging requests do not: learning them at
+        # once took the first seconds of a mild failure for natural variation
+        # and excused the rest of it. They wait one block, and longer while a
+        # failure is suspected.
+        self._learn_wander(reqs, {k: v for k, v in hits.items() if k not in HELD})
+        self.held.append([reqs, {k: hits[k] for k in HELD}])
+        if max(self.score[k] for k in HELD) >= self.cfg["suspect"] * self.cfg["threshold"]:
+            self.held = self.held[-3:]
+            return
+        while len(self.held) > 1:
+            self._learn_wander(*self.held.pop(0))
+
+    def _learn_wander(self, reqs: int, hits: dict) -> None:
+        for sig in hits:
             seen, mean, var = self.wander[sig]
             rate = hits[sig] / reqs
             weight = max(1 / (seen + 1), 0.03)
@@ -341,7 +357,7 @@ class RequestDetector:
     def _advance_baseline(self, tick, elapsed, now, events) -> None:
         cfg = self.cfg
         if self.active:
-            self.pending = []       # whatever led up to the incident is not healthy data
+            self.pending, self.held = [], []    # whatever led up to the incident is not healthy data
             oldest = min(a["opened"] for a in self.active.values())
             # A service failing over the fixed limit is never the new normal.
             if now - oldest > cfg["adopt_after_s"] and LIMIT not in self.active:

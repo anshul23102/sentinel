@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import {
   generateLogBatch, generateHealthSnapshot, generateAnomalies,
   generateAiAnalyses, generateTimeseriesPoint, generateInitialTimeseries,
-  generateInitialHealthHistory, setMockScenario, getMockScenario,
+  generateInitialHealthHistory, setMockScenario, getMockScenario, generateCoverage, mockRehearsal,
 } from './mockData'
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
@@ -34,6 +34,25 @@ function getSessionId() {
 }
 export const SESSION_ID = getSessionId()
 
+// A private session needs its key. Open the dashboard once as
+// /?session=live-shop#key=THE_KEY: the part after # is never sent to any
+// server, and it is removed from the address bar straight away.
+function getSessionKey() {
+  const slot = `sentinel_key_${SESSION_ID}`
+  const given = new URLSearchParams(window.location.hash.slice(1)).get('key')
+  if (given && /^[A-Za-z0-9_-]{16,200}$/.test(given)) {
+    localStorage.setItem(slot, given)
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  }
+  return localStorage.getItem(slot)
+}
+const SESSION_KEY = getSessionKey()
+
+/** Headers that identify this browser's session on every API request. */
+export const sessionHeaders = (extra = {}) => ({
+  ...extra, 'X-Session-Id': SESSION_ID, ...(SESSION_KEY ? { 'X-Session-Key': SESSION_KEY } : {}),
+})
+
 const WS_URL = BACKEND.replace(/^http/, 'ws') + `/ws?session=${SESSION_ID}`
 
 // How long to wait for a real backend before switching to demo mode (ms)
@@ -52,6 +71,7 @@ export function useWebSocket() {
   const [health,          setHealth]          = useState({})
   const [healthHistory,   setHealthHistory]   = useState([])
   const [anomalies,       setAnomalies]       = useState([])
+  const [coverage,        setCoverage]        = useState(null)
   const [aiAnalyses,      setAiAnalyses]      = useState({})
   const [timeseries,      setTimeseries]      = useState([])
   const [currentScenario, setCurrentScenario] = useState('normal')
@@ -77,6 +97,7 @@ export function useWebSocket() {
     setTimeseries(generateInitialTimeseries(60))
     setHealthHistory(generateInitialHealthHistory(40))
     setHealth(generateHealthSnapshot())
+    setCoverage(generateCoverage())
 
     // Tick every second
     demoLoop.current = setInterval(() => {
@@ -123,6 +144,7 @@ export function useWebSocket() {
     setRecentLogs([])
     setAnomalies([])
     setAiAnalyses({})
+    setCoverage(null)
     setLiveStats({ avgLatency: 0, errorRate: 0, rps: 0, maxLatency: 0 })
   }, [])
 
@@ -130,7 +152,7 @@ export function useWebSocket() {
   const fetchTimeseries = useCallback(async () => {
     if (isMock.current || !isPageVisible.current) return
     try {
-      const r    = await fetch(`${API_URL}/api/timeseries?minutes=5`, { headers: { 'X-Session-Id': SESSION_ID } })
+      const r    = await fetch(`${API_URL}/api/timeseries?minutes=5`, { headers: sessionHeaders() })
       const data = await r.json()
       if (Array.isArray(data) && data.length > 0) {
         setTimeseries(prev => {
@@ -151,7 +173,7 @@ export function useWebSocket() {
 
     function connect() {
       if (disposed) return
-      const socket = new WebSocket(WS_URL)
+      const socket = SESSION_KEY ? new WebSocket(WS_URL, ['sentinel', `key.${SESSION_KEY}`]) : new WebSocket(WS_URL)
       ws.current = socket
 
       // Guards against a stale socket's async close/message handlers firing
@@ -212,6 +234,10 @@ export function useWebSocket() {
             setAnomalies(prev => prev.map(a => ids.includes(a.id) ? { ...a, resolved_at } : a))
             break
           }
+
+          case 'coverage':
+            setCoverage(msg.data)
+            break
 
           case 'init_anomalies':
             setAnomalies(msg.data)
@@ -294,12 +320,27 @@ export function useWebSocket() {
     }
     const response = await fetch(`${API_URL}/api/scenario`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Session-Id': SESSION_ID },
+      headers: sessionHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ scenario, intensity }),
     })
     if (!response.ok) throw new Error(`Scenario could not be applied (HTTP ${response.status}).`)
     logBuffer.current = []
     setCurrentScenario(scenario)
+  }, [])
+
+  // "If this happened right now, would we know?"
+  const rehearse = useCallback(async (endpoint, fault, size) => {
+    if (isMock.current) {
+      await new Promise(r => setTimeout(r, 500))
+      return mockRehearsal(endpoint, fault, size)
+    }
+    const r = await fetch(`${API_URL}/api/rehearse`, {
+      method:  'POST',
+      headers: sessionHeaders({ 'Content-Type': 'application/json' }),
+      body:    JSON.stringify({ endpoint, fault, size }),
+    })
+    if (!r.ok) throw new Error(r.status === 429 ? 'Too many questions at once. Try again in a minute.' : 'The rehearsal could not be run. Try again.')
+    return r.json()
   }, [])
 
   const sendChat = useCallback(async (message, history) => {
@@ -318,7 +359,7 @@ export function useWebSocket() {
     }
     const r = await fetch(`${API_URL}/api/chat`, {
       method:  'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Session-Id': SESSION_ID },
+      headers: sessionHeaders({ 'Content-Type': 'application/json' }),
       body:    JSON.stringify({ message, history }),
     })
     return r.json()
@@ -331,15 +372,15 @@ export function useWebSocket() {
     }
     const r = await fetch(`${API_URL}/api/incident-report`, {
       method: 'POST',
-      headers: { 'X-Session-Id': SESSION_ID },
+      headers: sessionHeaders(),
     })
     return r.json()
   }, [])
 
   return {
-    connected, demoMode, health, healthHistory, anomalies, aiAnalyses,
+    connected, demoMode, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
-    injectScenario, sendChat, getIncidentReport,
+    injectScenario, sendChat, getIncidentReport, rehearse,
   }
 }

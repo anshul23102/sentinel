@@ -19,6 +19,17 @@ const NAV = [
     ),
   },
   {
+    id: 'blindspots',
+    label: 'Blind Spots',
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c7 0 10 8 10 8a13.2 13.2 0 0 1-1.67 2.68"/><path d="M6.6 6.6A13.5 13.5 0 0 0 2 12s3 8 10 8a9.7 9.7 0 0 0 5.4-1.6"/>
+        <line x1="2" y1="2" x2="22" y2="22"/>
+      </svg>
+    ),
+    count: 'blind',
+  },
+  {
     id: 'incidents',
     label: 'Incidents',
     icon: (
@@ -27,7 +38,7 @@ const NAV = [
         <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
       </svg>
     ),
-    badge: true,
+    count: 'open',
   },
   {
     id: 'assistant',
@@ -48,8 +59,9 @@ function computeScore(health) {
   return Math.max(0, 100 - criticals * 18 - degraded * 7)
 }
 
-export default function Sidebar({ page, setPage, anomalyCount, connected, demoMode, health = {} }) {
+export default function Sidebar({ page, setPage, anomalyCount, connected, demoMode, blindCount = 0, endpointCount = 0, health = {} }) {
   const score     = computeScore(health)
+  const counts    = { open: anomalyCount, blind: blindCount }
   const scoreColor = score >= 80 ? '#34d399' : score >= 50 ? '#fbbf24' : '#f87171'
 
   return (
@@ -100,7 +112,7 @@ export default function Sidebar({ page, setPage, anomalyCount, connected, demoMo
                 boxShadow: connected ? '0 0 8px rgba(167,139,250,1)' : 'none',
                 animation: connected ? 'pulse 2s infinite' : 'none',
               }} />
-              <span style={{ fontSize: 10, color: connected ? (demoMode ? '#fbbf24' : '#c4b5fd') : 'var(--app-muted-strong)', fontWeight: 600 }}>
+              <span style={{ fontSize: 10, color: connected ? (demoMode ? '#fbbf24' : 'light-dark(#6d28d9, #c4b5fd)') : 'var(--app-muted-strong)', fontWeight: 600 }}>
                 {connected ? (demoMode ? 'Demo' : 'Live') : 'Off'}
               </span>
             </div>
@@ -159,14 +171,14 @@ export default function Sidebar({ page, setPage, anomalyCount, connected, demoMo
                 background: 'var(--app-card-bg)', border: '1px solid var(--app-card-border)',
                 borderRadius: 4, padding: '1px 5px', flexShrink: 0, fontFamily: 'monospace',
               }}>{idx + 1}</span>
-              {item.badge && anomalyCount > 0 && (
+              {item.count && counts[item.count] > 0 && (
                 <span style={{
                   fontSize: 10, fontWeight: 700,
                   background: 'rgba(139,92,246,0.18)',
-                  color: '#c4b5fd',
+                  color: 'light-dark(#6d28d9, #c4b5fd)',
                   border: '1px solid rgba(139,92,246,0.3)',
                   borderRadius: 20, padding: '1px 7px', flexShrink: 0,
-                }}>{anomalyCount}</span>
+                }}>{counts[item.count]}</span>
               )}
             </button>
           )
@@ -176,14 +188,14 @@ export default function Sidebar({ page, setPage, anomalyCount, connected, demoMo
       {/* Footer */}
       <div style={{ padding: '16px 20px 24px', borderTop: '1px solid var(--text-05)' }}>
         <div style={{ fontSize: 10, color: 'var(--app-muted-strong)', lineHeight: 1.9, marginBottom: 8 }}>
-          8 endpoints monitored<br />
+          {endpointCount} endpoints monitored<br />
           GPT-OSS 120B via Groq
         </div>
         <div style={{
           display: 'flex', alignItems: 'center', gap: 5,
           fontSize: 9, color: 'var(--app-muted-strong)', fontFamily: 'monospace',
         }}>
-          <span style={{ background: 'var(--text-06)', border: '1px solid var(--text-08)', borderRadius: 3, padding: '1px 4px' }}>1-4</span>
+          <span style={{ background: 'var(--text-06)', border: '1px solid var(--text-08)', borderRadius: 3, padding: '1px 4px' }}>1-5</span>
           <span>navigate</span>
           <span style={{ marginLeft: 6, background: 'var(--text-06)', border: '1px solid var(--text-08)', borderRadius: 3, padding: '1px 4px' }}>Esc</span>
           <span>dismiss</span>
