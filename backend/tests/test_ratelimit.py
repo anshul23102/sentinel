@@ -150,3 +150,10 @@ async def test_require_api_key_accepts_the_correct_key_when_enabled(monkeypatch)
     monkeypatch.setattr(ratelimit, "REQUIRE_API_KEY", True)
     monkeypatch.setattr(ratelimit, "ADMIN_API_KEY", "secret-test-key")
     await ratelimit.require_api_key(_FakeRequest(headers={"x-api-key": "secret-test-key"}))  # must not raise
+
+
+def test_a_named_header_is_the_only_one_believed(monkeypatch):
+    monkeypatch.setattr(ratelimit, "CLIENT_IP_HEADER", "x-real-ip")
+    forged = _FakeRequest(ip="10.0.0.1", headers={"x-forwarded-for": "6.6.6.6", "x-real-ip": "203.0.113.9"})
+    assert ratelimit._client_ip(forged) == "203.0.113.9"
+    assert ratelimit._client_ip(_FakeRequest(ip="10.0.0.1", headers={"x-forwarded-for": "6.6.6.6"})) == "10.0.0.1"

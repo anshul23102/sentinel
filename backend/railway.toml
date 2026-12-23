@@ -1,5 +1,10 @@
 [deploy]
-startCommand = "uvicorn main:app --host 0.0.0.0 --port 8000"
-healthcheckPath = "/api/health"
+# Railway picks the port and passes it in PORT, which only a shell can fill in.
+# --forwarded-allow-ips= leaves TRUST_PROXY_HEADERS as the only switch that
+# decides whose word is taken for a visitor's address (see ratelimit.py). On
+# Railway, set TRUST_PROXY_HEADERS=x-real-ip, or all visitors share one limit.
+startCommand = '/bin/sh -c "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --forwarded-allow-ips="'
+# Checks Postgres and Redis. /api/health would open a practice shop every time.
+healthcheckPath = "/readyz"
 healthcheckTimeout = 30
 restartPolicyType = "on_failure"
