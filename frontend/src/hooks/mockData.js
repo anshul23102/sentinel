@@ -20,6 +20,8 @@ const DRILLS = {
     advice: 'The search server is running out of memory and keeps pausing to free some. Products is slow because it waits for search.\n\n1. Restart search to recover now.\n2. Check what grew in memory since the last release.\n3. Put a limit on its cache.' },
   rate_limit_cascade: { hits: ['/api/auth/login', '/api/users/profile'], slower: 1.2, failing: 0.45, status: 429, error: 'too many requests',
     advice: 'The login provider is refusing requests because too many were sent. Profiles fail because they need a login first.\n\n1. Find out which client sends the most login requests.\n2. Retry with growing pauses instead of at once.\n3. Ask the provider for a higher limit.' },
+  bad_release:        { hits: ['/api/cart', '/api/checkout'], slower: 5, failing: 0.45, status: 500, error: 'cannot read quantity of undefined', releases: 'cart-service',
+    advice: 'The new version of the cart service fails on many requests, and checkout fails with it because it reads the cart. The trouble began when that version went out.\n\n1. Roll the cart service back to the previous version.\n2. Check that failures stop, which confirms the cause.\n3. Find out why the tests did not catch it.' },
   network_partition:  { hits: ['/api/inventory', '/api/checkout'], slower: 3, failing: 0.6, status: 503, error: 'network unreachable',
     advice: 'The warehouse system cannot be reached over the network. Checkout fails because it checks stock first.\n\n1. Check the network route to the warehouse.\n2. Let checkout continue with the last known stock.\n3. Move traffic to a working location.' },
 }
@@ -28,10 +30,14 @@ const NOTICED_AFTER = 7, WINDOW = 60  // seconds
 let _scenario = 'normal'
 // Incidents keep the same id and start time for as long as a drill runs.
 let _scenarioStartedAt = Date.now()
+let _release = null, _releases = 0
 
 export function setMockScenario(s) {
   _scenario = DRILLS[s] ? s : 'normal'
   _scenarioStartedAt = Date.now()
+  const service = DRILLS[_scenario]?.releases
+  _release = service ? { id: ++_releases, service, version: `2.${_releases}.0`, released_at: new Date().toISOString() } : null
+  return _release
 }
 const drillOn = endpoint => DRILLS[_scenario]?.hits.includes(endpoint) ? DRILLS[_scenario] : null
 
@@ -95,6 +101,7 @@ export function generateAnomalies() {
       root_cause_chain: [{ step: 1, component: slow ? 'Latency' : 'Error rate', signal, confidence: 0.97 }],
       started_seconds_ago: after,
       after,
+      ...(_release && { release: { ..._release, seconds_before: 0 } }),
     }
   }).filter(a => running >= a.after)
 }

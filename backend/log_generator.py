@@ -108,6 +108,20 @@ SCENARIOS = {
         ],
         "status_override": 429,
     },
+    # The one drill caused by a release. main.py records the release itself.
+    "bad_release": {
+        "error_rate":    0.45,
+        "base_latency":  420,
+        "latency_std":   110,
+        "description":   "A new version of the cart service that fails on many requests",
+        "releases":      "cart-service",
+        "affected_endpoints": ["/api/cart", "/api/checkout"],
+        "error_messages": [
+            "TypeError: cannot read property 'quantity' of undefined",
+            "KeyError: 'discount_code' in cart totals",
+            "Cart totals: unexpected response format",
+        ],
+    },
     "network_partition": {
         "error_rate":    0.65,
         "base_latency":  4800,

@@ -91,6 +91,7 @@ export function useWebSocket() {
   const [healthHistory,   setHealthHistory]   = useState([])
   const [anomalies,       setAnomalies]       = useState([])
   const [coverage,        setCoverage]        = useState(null)
+  const [releases,        setReleases]        = useState([])
   const [tracedCalls,     setTracedCalls]     = useState([])
   const [aiAnalyses,      setAiAnalyses]      = useState({})
   const [timeseries,      setTimeseries]      = useState([])
@@ -127,6 +128,7 @@ export function useWebSocket() {
     setRecentLogs([])
     setAnomalies([])
     setAiAnalyses({})
+    setReleases([])
     setMockScenario(currentScenarioRef.current)
     isMock.current = true
     setDemoMode(true)
@@ -292,6 +294,14 @@ export function useWebSocket() {
             setCoverage(msg.data)
             break
 
+          case 'releases':
+            setReleases(msg.data)
+            break
+
+          case 'release':
+            setReleases(prev => prev.some(r => r.id === msg.data.id) ? prev : [msg.data, ...prev].slice(0, 50))
+            break
+
           case 'calls':
             setTracedCalls(msg.data)
             break
@@ -372,7 +382,8 @@ export function useWebSocket() {
     if (isMock.current) {
       logBuffer.current = []
       setCurrentScenario(scenario)
-      setMockScenario(scenario)
+      const release = setMockScenario(scenario)
+      if (release) setReleases(prev => [release, ...prev])
       return
     }
     const response = await fetch(`${API_URL}/api/scenario`, {
@@ -436,7 +447,7 @@ export function useWebSocket() {
   }, [])
 
   return {
-    connected, denied, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
+    connected, denied, releases, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
     // Who calls whom: read from traces, or known in advance for the practice shop.
