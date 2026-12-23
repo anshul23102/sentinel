@@ -112,6 +112,9 @@ async def _create_schema(conn) -> None:
             END $$;
         """)
     await conn.execute("ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS resolved_at TEXT")
+    await conn.execute("ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS details JSONB")
+    await conn.execute("ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS analysis JSONB")
+    await conn.execute("ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS trace JSONB")
     # Indexes for the hot query paths — session_id first, since every
     # query now filters on it before anything else.
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_sid_ts ON logs(session_id, timestamp)")
@@ -150,19 +153,28 @@ async def bulk_insert_logs(session_id: str, logs: list[dict]):
             for log in logs
         ])
 
+# What an incident carries beyond its own columns, kept so it reads the same after a reload.
+DETAIL_KEYS = ("affected_endpoints", "origin", "started_seconds_ago")
+
 async def insert_anomaly(session_id: str, anomaly: dict) -> int:
     async with _pool.acquire() as conn:
         row = await conn.fetchrow("""
-            INSERT INTO anomalies (session_id, detected_at, anomaly_type, severity, endpoint, description, root_cause_chain, suggested_fix)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO anomalies (session_id, detected_at, anomaly_type, severity, endpoint, description, root_cause_chain, suggested_fix, details)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING id
         """,
             session_id, anomaly["detected_at"], anomaly["anomaly_type"], anomaly["severity"],
             anomaly["endpoint"], anomaly["description"],
             json.dumps(anomaly.get("root_cause_chain", [])),
-            anomaly.get("suggested_fix", "")
+            anomaly.get("suggested_fix", ""),
+            json.dumps({k: anomaly[k] for k in DETAIL_KEYS if k in anomaly}),
         )
         return row["id"]
+
+async def save_analysis(session_id: str, anomaly_id: int, analysis: dict) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE anomalies SET analysis = $3 WHERE session_id = $1 AND id = $2",
+                           session_id, anomaly_id, json.dumps(analysis))
 
 async def resolve_anomalies(session_id: str, endpoint: str, types: list[str], resolved_at: str) -> list[int]:
     """Mark this endpoint's open incidents of the given types as over."""
@@ -188,6 +200,40 @@ async def get_recent_logs(session_id: str, limit: int = 200, endpoint: str = Non
             )
         return [dict(r) for r in rows]
 
+def _incident(row) -> dict:
+    d = dict(row)
+    try:
+        d["root_cause_chain"] = json.loads(d["root_cause_chain"] or "[]")
+    except (json.JSONDecodeError, TypeError):
+        d["root_cause_chain"] = []
+    d.update(dict.fromkeys(DETAIL_KEYS), **json.loads(d.pop("details") or "{}"))  # same keys on every row, as the CSV export needs
+    d["analysis"] = json.loads(d["analysis"]) if d["analysis"] else None
+    return d
+
+async def get_anomaly(session_id: str, anomaly_id: int) -> dict | None:
+    """One incident, with the measurements saved around it."""
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM anomalies WHERE session_id = $1 AND id = $2", session_id, anomaly_id)
+    return row and {**_incident(row), "trace": json.loads(row["trace"]) if row["trace"] else None}
+
+async def save_trace(session_id: str, anomaly_id: int, trace: dict) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute("UPDATE anomalies SET trace = $3 WHERE session_id = $1 AND id = $2",
+                           session_id, anomaly_id, json.dumps(trace, separators=(",", ":")))
+
+async def get_buckets(session_id: str, start: str, end: str, seconds: int, endpoints: list[str] | None = None) -> list[dict]:
+    """Requests between two moments, summed per endpoint per `seconds`, oldest first."""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT floor(extract(epoch FROM timestamp::timestamp) / $4)::bigint AS bucket, endpoint,
+                   AVG(latency_ms)::float AS avg_latency, COUNT(*) AS req_count,
+                   COUNT(*) FILTER (WHERE status_code >= 400) AS errors
+            FROM logs
+            WHERE session_id = $1 AND timestamp >= $2 AND timestamp <= $3 AND ($5::text[] IS NULL OR endpoint = ANY($5))
+            GROUP BY bucket, endpoint ORDER BY bucket
+        """, session_id, start, end, seconds, endpoints)
+        return [dict(r) for r in rows]
+
 async def get_recent_anomalies(session_id: str, limit: int = 20):
     limit = max(1, min(limit, MAX_ROW_LIMIT))
     async with _pool.acquire() as conn:
@@ -196,11 +242,8 @@ async def get_recent_anomalies(session_id: str, limit: int = 20):
         )
         result = []
         for r in rows:
-            d = dict(r)
-            try:
-                d["root_cause_chain"] = json.loads(d["root_cause_chain"] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                d["root_cause_chain"] = []
+            d = _incident(r)
+            d.pop("trace")      # large, and only needed one incident at a time
             result.append(d)
         return result
 

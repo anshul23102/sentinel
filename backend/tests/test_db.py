@@ -166,3 +166,23 @@ async def test_prune_old_anomalies_only_affects_the_given_session(sid):
     assert await db.get_recent_anomalies(sid, limit=10) == []
     assert len(await db.get_recent_anomalies(other, limit=10)) == 1  # untouched
     await db.delete_session_data(other)
+
+
+@pytest.mark.asyncio
+async def test_an_incident_keeps_its_details_and_explanation(sid):
+    anomaly_id = await db.insert_anomaly(sid, {
+        "detected_at": "2026-01-01T00:00:00", "anomaly_type": "cascade_failure",
+        "severity": "critical", "endpoint": "multiple", "description": "test",
+        "origin": "/api/db", "affected_endpoints": ["/api/db", "/api/front"],
+    })
+    assert (await db.get_recent_anomalies(sid))[0]["analysis"] is None
+    await db.save_analysis(sid, anomaly_id, {"analysis": "It was the database."})
+    stored = (await db.get_recent_anomalies(sid))[0]
+    assert stored["origin"] == "/api/db" and stored["affected_endpoints"] == ["/api/db", "/api/front"]
+    assert stored["analysis"]["analysis"] == "It was the database."
+    await db.insert_anomaly(sid, {
+        "detected_at": "2026-01-01T00:00:01", "anomaly_type": "latency_spike",
+        "severity": "warning", "endpoint": "/api/db", "description": "test",
+    })
+    plain, cascade = await db.get_recent_anomalies(sid)
+    assert plain.keys() == cascade.keys()

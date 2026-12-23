@@ -111,9 +111,12 @@ async def test_a_login_route_that_answers_401_a_lot_is_healthy(world, sid):
 @pytest.mark.asyncio
 async def test_health_is_relative_to_each_endpoints_own_normal(world, sid):
     slow_but_normal, fast = (900.0, 0.0, 500, 10), (10.0, 0.0, 500, 10)
-    await world.run(5, {"/api/export": slow_but_normal, "/api/ping": fast})
+    broken = (10.0, 1.0, 500, 10)
+    await world.run(5, {"/api/export": slow_but_normal, "/api/ping": fast, "/api/broken": broken})
     early = await get_health_snapshot(sid)
-    assert early["/api/export"]["learning"] and early["/api/export"]["status"] == "critical"   # fixed limits for now
+    # Nobody knows yet whether 900 ms is slow here, but failing is failing.
+    assert early["/api/export"]["learning"] and early["/api/export"]["status"] == "healthy"
+    assert early["/api/broken"]["learning"] and early["/api/broken"]["status"] == "critical"
 
     await world.run(80, {"/api/export": slow_but_normal, "/api/ping": fast})
     known = await get_health_snapshot(sid)
