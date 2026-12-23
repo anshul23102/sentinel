@@ -1,370 +1,174 @@
-import { useState, useCallback } from 'react'
+import { useEffect, useState } from 'react'
+import { Strips } from '../components/Charts'
 import Markdown from '../components/Markdown'
+import { useNow } from './Now'
 import { sessionHeaders } from '../hooks/useWebSocket'
-import { ANOMALY_TYPES, anomalyType, isOpen } from '../anomalyTypes'
+import { href } from '../lib/route'
+import { KINDS, byImportance, clock, duration, incidentTitle, isOpen, lasted, median, percent, plural, shortName, toDate } from '../lib/format'
 
-const SEVERITY_STYLE = {
-  critical: { color: '#f87171', bg: 'rgba(248,113,113,0.1)',  border: 'rgba(248,113,113,0.3)',  dot: '#f87171' },
-  high:     { color: '#fb923c', bg: 'rgba(251,146,60,0.08)',  border: 'rgba(251,146,60,0.25)',  dot: '#fb923c' },
-  medium:   { color: '#fbbf24', bg: 'rgba(251,191,36,0.08)', border: 'rgba(251,191,36,0.22)', dot: '#fbbf24' },
-  low:      { color: '#a78bfa', bg: 'rgba(167,139,250,0.08)', border: 'rgba(167,139,250,0.2)', dot: '#a78bfa' },
+const API = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
+
+async function download(format) {
+  const r = await fetch(`${API}/api/incidents/export?format=${format}`, { headers: sessionHeaders() })
+  if (!r.ok) throw new Error()
+  const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(await r.blob()), download: `sentinel_incidents.${format}` })
+  link.click()
+  URL.revokeObjectURL(link.href)
 }
 
-const FILTERS = ['all', 'open', 'critical', ...Object.keys(ANOMALY_TYPES)]
-const FILTER_LABEL = { all: 'All', open: 'Ongoing', critical: 'Critical' }
-
-export default function Incidents({ anomalies, aiAnalyses }) {
-  const [filter, setFilter] = useState('all')
-  const [showExportMenu, setShowExportMenu] = useState(false)
-
-  const handleExport = async (format) => {
-    setShowExportMenu(false)
-    try {
-      const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
-      const res = await fetch(`${BACKEND}/api/incidents/export?format=${format}`, {
-        headers: sessionHeaders(),
-      })
-      if (!res.ok) throw new Error('Export failed')
-      const blob = await res.blob()
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `sentinel_incidents.${format}`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-    } catch (err) {
-      alert('Export failed. Make sure the backend is running.')
-    }
-  }
-
-  const matches = (a, f) => f === 'all' || (f === 'open' ? isOpen(a) : f === 'critical' ? a.severity === 'critical' : a.anomaly_type === f)
-  const filtered = anomalies.filter(a => matches(a, filter))
-  const counts = Object.fromEntries(FILTERS.map(f => [f, anomalies.filter(a => matches(a, f)).length]))
-  const filterLabel = (f) => FILTER_LABEL[f] || anomalyType(f).label
-
+/** When each incident began and ended, one line per endpoint. */
+function Timeline({ incidents, chosen, now }) {
+  const start = Math.max(now - 3600_000, Math.min(...incidents.map(a => +toDate(a.detected_at)))) - 5000
+  const at = t => Math.min(100, Math.max(0, (t - start) / (now - start) * 100))
+  const lanes = [...new Set(incidents.map(a => a.endpoint))]
   return (
-    <div style={{ padding: '64px 60px', maxWidth: 960 }}>
-
-      {/* Header */}
-      <div style={{ marginBottom: 44, textAlign: 'center' }}>
-        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-35)', textTransform: 'uppercase', letterSpacing: '1px', marginBottom: 14 }}>
-          Observability
+    <div className="lanes" aria-hidden="true">
+      {lanes.map(ep => (
+        <div key={ep}><span className="small">{ep === 'multiple' ? 'several' : shortName(ep)}</span>
+          <div>{incidents.filter(a => a.endpoint === ep && (isOpen(a) || +toDate(a.resolved_at) > start)).map(a => {
+            const from = at(+toDate(a.detected_at)), to = at(isOpen(a) ? now : +toDate(a.resolved_at))
+            return <a key={a.id} tabIndex={-1} href={href('incidents', a.id)} title={incidentTitle(a)} className={`${isOpen(a) ? 'open' : ''} ${a.id === chosen ? 'chosen' : ''}`} style={{ left: `${from}%`, width: `max(6px, ${to - from}%)` }} />
+          })}</div>
         </div>
-        <h1 style={{
-          fontSize: 48, fontWeight: 900, letterSpacing: '-2px', lineHeight: 1.1, marginBottom: 14,
-          background: 'var(--heading-gradient)',
-          WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text',
-        }}>
-          Incidents
-        </h1>
-        <p style={{ fontSize: 15, color: 'var(--text-38)', lineHeight: 1.7, maxWidth: 420, margin: '0 auto' }}>
-          AI-diagnosed anomalies with root cause chains and actionable fix steps
-        </p>
-      </div>
-
-      {/* Filter bar */}
-      <div style={{ display: 'flex', gap: 6, marginBottom: 28, flexWrap: 'wrap', alignItems: 'center' }}>
-        <span style={{ fontSize: 10, fontWeight: 600, color: 'var(--text-22)', textTransform: 'uppercase', letterSpacing: '0.7px', marginRight: 4 }}>Filter</span>
-        {FILTERS.map(f => {
-          const active = filter === f
-          const count  = counts[f]
-          return (
-            <button key={f} onClick={() => setFilter(f)} style={{
-              padding: '5px 13px', borderRadius: 20, fontSize: 11, fontWeight: active ? 600 : 400,
-              border:     `1px solid ${active ? 'rgba(167,139,250,0.4)' : 'var(--text-09)'}`,
-              background: active ? 'var(--app-pill-border)' : 'transparent',
-              color:      active ? 'var(--p3)' : 'var(--text-42)',
-              cursor: 'pointer', transition: 'all 0.15s',
-              display: 'flex', alignItems: 'center', gap: 6,
-            }}>
-              <span>{filterLabel(f)}</span>
-              {count > 0 && (
-                <span style={{
-                  fontSize: 9, fontWeight: 700, minWidth: 16, height: 16, borderRadius: 8,
-                  background: active ? 'rgba(196,181,253,0.25)' : 'var(--text-10)',
-                  color: active ? '#ddd6fe' : 'var(--text-50)',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 4px',
-                }}>{count}</span>
-              )}
-            </button>
-          )
-        })}
-
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 12, position: 'relative' }}>
-          <button
-            onClick={() => setShowExportMenu(!showExportMenu)}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 6,
-              padding: '7px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600,
-              background: showExportMenu ? 'rgba(139,92,246,0.2)' : 'rgba(139,92,246,0.08)',
-              border: '1px solid rgba(139,92,246,0.35)',
-              color: '#c4b5fd', cursor: 'pointer', transition: 'all 0.18s', letterSpacing: '0.3px',
-            }}
-            onMouseEnter={e => e.currentTarget.style.background = 'rgba(139,92,246,0.2)'}
-            onMouseLeave={e => e.currentTarget.style.background = showExportMenu ? 'rgba(139,92,246,0.2)' : 'rgba(139,92,246,0.08)'}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" strokeWidth="2.5">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="7 10 12 15 17 10"/>
-              <line x1="12" y1="15" x2="12" y2="3"/>
-            </svg>
-            Export
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" strokeWidth="2.5"
-              style={{ transform: showExportMenu ? 'rotate(180deg)' : 'none', transition: '0.2s' }}>
-              <polyline points="6 9 12 15 18 9"/>
-            </svg>
-          </button>
-
-          {showExportMenu && (
-            <div style={{
-              position: 'absolute', top: '40px', right: 0,
-              background: 'var(--app-bg)', border: '1px solid var(--bg-10)',
-              borderRadius: 8, padding: 8,
-              display: 'flex', flexDirection: 'column', gap: 6, zIndex: 100,
-            }}>
-              <button onClick={() => handleExport('csv')} style={{
-                padding: '6px 14px', borderRadius: 6, fontSize: 11, fontWeight: 600,
-                background: 'rgba(167,139,250,0.1)', border: '1px solid rgba(167,139,250,0.3)',
-                color: '#c4b5fd', cursor: 'pointer',
-              }}>
-                CSV
-              </button>
-              <button onClick={() => handleExport('json')} style={{
-                padding: '6px 14px', borderRadius: 6, fontSize: 11, fontWeight: 600,
-                background: 'rgba(167,139,250,0.1)', border: '1px solid rgba(167,139,250,0.3)',
-                color: '#c4b5fd', cursor: 'pointer', width: '100%',
-              }}>
-                JSON
-              </button>
-            </div>
-          )}
-
-          <span style={{ fontSize: 11, color: 'var(--text-20)' }}>
-            {filtered.length} incident{filtered.length !== 1 ? 's' : ''}
-          </span>
-        </div>
-      </div>
-
-      {filtered.length === 0 ? (
-        <div style={{
-          padding: '64px 48px', borderRadius: 16, textAlign: 'center',
-          background: 'var(--bg-025)', border: '1px solid var(--bg-08)',
-        }}>
-          <div style={{ fontSize: 28, marginBottom: 16, opacity: 0.5 }}>✦</div>
-          <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-42)', marginBottom: 10 }}>
-            {filter === 'all' ? 'No incidents detected' : `No ${filterLabel(filter).toLowerCase()} incidents`}
-          </div>
-          <div style={{ fontSize: 13, color: 'var(--text-30)', lineHeight: 1.8, maxWidth: 340, margin: '0 auto' }}>
-            Inject a failure from the Overview page to see AI diagnosis in action.
-            Try <span style={{ color: 'var(--p3)', fontWeight: 600 }}>"DB Slowdown"</span> — incidents appear within 5 seconds.
-          </div>
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {filtered.map((a, i) => (
-            <IncidentCard
-              key={a.id ?? `${a.detected_at}-${i}`}
-              anomaly={a}
-              analysis={a.id != null ? aiAnalyses?.[a.id] : null}
-              open={i < 2}
-              index={i}
-            />
-          ))}
-        </div>
-      )}
+      ))}
+      <p className="small soft"><span>{clock(start)}</span><span>now</span></p>
     </div>
   )
 }
 
-function CopyButton({ text }) {
-  const [copied, setCopied] = useState(false)
-  const copy = useCallback(() => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    })
-  }, [text])
+function Copy({ text }) {
+  const [done, setDone] = useState(false)
+  return <button className="btn small" onClick={() => navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1800) })}>{done ? 'Copied' : 'Copy'}</button>
+}
+
+/** Before, during and after, from the requests themselves. */
+function Measured({ a, getTrace }) {
+  const [trace, setTrace] = useState(undefined)
+  const [picked, setPicked] = useState(null)
+  const open = isOpen(a)
+  useEffect(() => {
+    let gone = false
+    const load = () => getTrace(a.id).then(t => { if (!gone) setTrace(t) }).catch(() => { if (!gone) setTrace(t => t ?? null) })
+    // The end of an incident is written a moment after it is announced.
+    const first = setTimeout(load, open ? 0 : 600), again = open && setInterval(load, 5000)
+    return () => { gone = true; clearTimeout(first); clearInterval(again) }
+  }, [a.id, open, getTrace])
+  const names = Object.keys(trace?.series ?? {}).sort((x, y) => (y === a.origin) - (x === a.origin))
+  if (!names.length) return trace === undefined ? <p className="empty-note" role="status">Loading the measurements.</p> : null
+  const shown = names.includes(picked) ? picked : names[0]
+  const noticed = +toDate(a.detected_at)
+  const marks = [
+    a.started_seconds_ago ? { t: noticed - a.started_seconds_ago * 1000, label: 'Began', kind: 'broke' } : null,
+    { t: noticed, label: 'Noticed', kind: 'noticed' },
+    a.resolved_at && { t: +toDate(a.resolved_at), label: 'Recovered', kind: 'over' },
+  ].filter(Boolean)
   return (
-    <button onClick={copy} style={{
-      padding: '3px 10px', borderRadius: 8, fontSize: 10, fontWeight: 600,
-      border: `1px solid ${copied ? 'rgba(52,211,153,0.35)' : 'var(--text-10)'}`,
-      background: copied ? 'rgba(52,211,153,0.1)' : 'var(--bg-04)',
-      color: copied ? '#6ee7b7' : 'var(--text-40)',
-      cursor: 'pointer', transition: 'all 0.18s', flexShrink: 0,
-    }}>
-      {copied ? 'Copied!' : 'Copy'}
-    </button>
+    <>
+      {names.length > 1 && <div className="choice" role="group" aria-label="Endpoint shown">{names.map(n => <button key={n} aria-pressed={n === shown} onClick={() => setPicked(n)}>{shortName(n)}</button>)}</div>}
+      <Strips key={shown} series={trace.series[shown]} marks={marks} seconds={Infinity} per={trace.seconds} />
+    </>
   )
 }
 
-function IncidentCard({ anomaly, analysis, open: defaultOpen, index }) {
-  const [open, setOpen] = useState(defaultOpen)
-  const typeInfo = anomalyType(anomaly.anomaly_type)
-  const ongoing = isOpen(anomaly)
-  const sevStyle = SEVERITY_STYLE[anomaly.severity] || SEVERITY_STYLE.low
-
+/** The same thing happening again is worth knowing before you fix it again. */
+function Before({ a, all, now }) {
+  const same = all.filter(b => b.id !== a.id && b.endpoint === a.endpoint && b.anomaly_type === a.anomaly_type && toDate(b.detected_at) < toDate(a.detected_at))
+    .sort((x, y) => toDate(y.detected_at) - toDate(x.detected_at))
+  if (!same.length) return null
   return (
-    <div style={{
-      background: open ? `${sevStyle.bg}` : 'var(--bg-025)',
-      border: `1px solid ${open ? sevStyle.border : 'var(--text-08)'}`,
-      borderLeft: `3px solid ${open ? sevStyle.dot : 'var(--text-10)'}`,
-      borderRadius: 14, overflow: 'hidden',
-      transition: 'all 0.22s ease',
-      animation: `fadeUp 0.38s ease ${index * 0.04}s both`,
-    }}>
+    <section><h2>It has happened before</h2>
+      <p>{plural(same.length, 'time')} in the incidents listed here. Last at <a href={href('incidents', same[0].id)}>{clock(same[0].detected_at)}</a>, for {duration(lasted(same[0], now))}.</p>
+    </section>
+  )
+}
 
-      {/* Row */}
-      <div
-        onClick={() => setOpen(!open)}
-        style={{ padding: '14px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
-      >
-        {/* Severity dot */}
-        <div style={{
-          width: 7, height: 7, borderRadius: '50%', background: sevStyle.dot, flexShrink: 0,
-          boxShadow: ongoing && anomaly.severity === 'critical' ? `0 0 10px ${sevStyle.dot}` : 'none',
-          animation: ongoing && anomaly.severity === 'critical' ? 'pulse 1.4s infinite' : 'none',
-        }} />
+function Detail({ a, all, analysis, now, ask, getTrace }) {
+  const open = isOpen(a), group = a.anomaly_type === 'cascade_failure'
+  const fresh = now - toDate(a.detected_at) < 60_000
+  const question = `What caused this incident, and what should I check first? ${incidentTitle(a)}, noticed at ${clock(a.detected_at)}. ${a.description}`
+  return (
+    <article className="incident">
+      <h1 className={open ? 'alarm' : ''}>{incidentTitle(a)}.</h1>
+      <p className="lede">{open ? `Going on for ${duration(lasted(a, now))}.` : `Over. It lasted ${duration(lasted(a, now))}.`} {a.severity === 'critical' ? 'Critical.' : 'A warning.'}</p>
+      <dl className="moments">
+        {a.started_seconds_ago != null && <div><dt>Began about</dt><dd>{clock(toDate(a.detected_at) - a.started_seconds_ago * 1000)}</dd></div>}
+        <div><dt>Noticed</dt><dd>{clock(a.detected_at)}</dd></div>
+        <div><dt>Recovered</dt><dd>{open ? 'Not yet' : clock(a.resolved_at)}</dd></div>
+      </dl>
 
-        {/* Type badge */}
-        <span style={{
-          fontSize: 10, fontWeight: 700, color: typeInfo.color,
-          background: typeInfo.bg, border: `1px solid ${typeInfo.border}`,
-          padding: '2px 9px', borderRadius: 20, flexShrink: 0,
-        }}>{typeInfo.label}</span>
+      {group && a.affected_endpoints && <section><h2>Where it spread</h2>
+        <p>{a.origin && <>Most likely started in <a href={href('endpoints', a.origin)}>{shortName(a.origin)}</a>, which changed the most compared with its own normal. </>}
+          Also affected: {a.affected_endpoints.filter(e => e !== a.origin).map((e, i) => <span key={e}>{i > 0 && ', '}<a href={href('endpoints', e)}>{shortName(e)}</a></span>)}.</p></section>}
 
-        {/* Severity badge */}
-        <span style={{
-          fontSize: 10, fontWeight: 600, textTransform: 'capitalize',
-          color: sevStyle.color, background: sevStyle.bg, border: `1px solid ${sevStyle.border}`,
-          padding: '2px 9px', borderRadius: 20, flexShrink: 0,
-        }}>{anomaly.severity}</span>
+      <section><h2>What Sentinel measured</h2>
+        <p>{a.description}</p>
+        <Measured a={a} getTrace={getTrace} />
+        {a.root_cause_chain?.length > 0 && <ul className="evidence">{a.root_cause_chain.map((s, i) => (
+          <li key={i}><strong>{s.component}</strong><span>{s.signal}</span>{!group && <span className="small soft">{percent(s.confidence)} sure</span>}</li>
+        ))}</ul>}
+      </section>
 
-        {/* State */}
-        <span
-          title={ongoing ? 'Still happening' : `Ended at ${anomaly.resolved_at.slice(11, 19)}`}
-          style={{
-            fontSize: 10, fontWeight: 600, padding: '2px 9px', borderRadius: 20, flexShrink: 0,
-            color: ongoing ? 'var(--text-50)' : '#34d399',
-            background: ongoing ? 'var(--bg-04)' : 'rgba(52,211,153,0.1)',
-            border: `1px solid ${ongoing ? 'var(--text-10)' : 'rgba(52,211,153,0.25)'}`,
-          }}
-        >{ongoing ? 'Ongoing' : 'Resolved'}</span>
+      <Before a={a} all={all} now={now} />
 
-        {/* Endpoint */}
-        <span style={{
-          fontSize: 12, fontFamily: "'JetBrains Mono', monospace",
-          color: 'var(--text-70)', flexShrink: 0,
-          cursor: 'text',
-        }}
-          onClick={e => { e.stopPropagation(); navigator.clipboard?.writeText(anomaly.endpoint) }}
-          title="Click to copy"
-        >
-          {anomaly.endpoint !== 'multiple' ? anomaly.endpoint : anomaly.origin ? `starts at ${anomaly.origin}` : 'multiple endpoints'}
-        </span>
+      <section><h2>What the AI makes of it</h2>
+        {analysis ? <>
+          <p className="small soft">Written from the measurements above by {analysis.model?.split('/').pop() ?? 'the assistant'}. Check it before you act on it.</p>
+          <Markdown text={analysis.analysis} />
+          <p className="actions"><button className="btn" onClick={() => ask(question)}>Ask a follow-up</button><Copy text={analysis.analysis} /></p>
+        </> : fresh ? <p className="soft" role="status">Reading the measurements. This takes a few seconds.</p>
+          : <><p className="soft">No written explanation was kept for this one.</p><p className="actions"><button className="btn" onClick={() => ask(question)}>Ask for one</button></p></>}
+      </section>
+    </article>
+  )
+}
 
-        {/* Description */}
-        <span style={{ fontSize: 12, color: 'var(--text-40)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {anomaly.description}
-        </span>
+export default function Incidents({ anomalies, aiAnalyses, item, ask, getTrace, demoMode, externalSession }) {
+  const now = useNow()
+  const [state, setState] = useState('all')
+  const [kind, setKind] = useState('')
+  const [problem, setProblem] = useState('')
+  const all = [...anomalies].sort(byImportance)
+  const shown = all.filter(a => (state === 'all' || (state === 'open' ? isOpen(a) : a.severity === 'critical')) && (!kind || a.anomaly_type === kind))
+  const chosen = all.find(a => String(a.id) === item) ?? shown[0]
+  const save = format => { setProblem(''); download(format).catch(() => setProblem('The file could not be made. Check the connection and try again.')) }
 
-        {/* Time */}
-        <span style={{ fontSize: 11, color: 'var(--text-25)', flexShrink: 0, fontFamily: 'monospace' }}>
-          {anomaly.detected_at?.slice(11, 19)}
-        </span>
+  const over = all.filter(a => !isOpen(a)), waits = all.map(a => a.started_seconds_ago).filter(s => s != null)
+  const facts = [
+    waits.length > 1 && `usually noticed within ${duration(median(waits))}`,
+    over.length > 1 && `${waits.length > 1 ? '' : 'usually '}over in ${duration(median(over.map(a => lasted(a, now))))}`,
+  ].filter(Boolean)
 
-        {/* Chevron */}
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--text-30)" strokeWidth="2"
-          style={{ transform: open ? 'rotate(180deg)' : 'none', transition: '0.22s', flexShrink: 0 }}>
-          <polyline points="6 9 12 15 18 9" />
-        </svg>
-      </div>
-
-      {/* Expanded */}
-      {open && (
-        <div style={{ borderTop: `1px solid ${sevStyle.border}`, padding: '20px 20px' }}>
-
-          {/* Root cause chain */}
-          {anomaly.root_cause_chain?.length > 0 && (
-            <div style={{ marginBottom: 20 }}>
-              <p style={{ fontSize: 10, fontWeight: 700, color: 'var(--text-30)', textTransform: 'uppercase', letterSpacing: '0.9px', marginBottom: 12 }}>
-                Root Cause Chain
-              </p>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {anomaly.root_cause_chain.map((step, i) => {
-                  const conf = Math.round(step.confidence * 100)
-                  const confColor = conf >= 80 ? '#f87171' : conf >= 60 ? '#fbbf24' : '#a78bfa'
-                  return (
-                    <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <div style={{
-                        background: 'var(--bg-04)',
-                        border: '1px solid var(--text-10)',
-                        borderRadius: 10, padding: '10px 14px',
-                      }}>
-                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-88)', marginBottom: 3 }}>{step.component}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-45)', marginBottom: 6 }}>{step.signal}</div>
-                        <div style={{
-                          fontSize: 10, color: confColor, fontWeight: 700,
-                          background: `${confColor}18`, border: `1px solid ${confColor}33`,
-                          padding: '2px 8px', borderRadius: 20, display: 'inline-block',
-                        }}>{conf}% confidence</div>
-                      </div>
-                      {i < anomaly.root_cause_chain.length - 1 && (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-20)" strokeWidth="2">
-                          <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
-                        </svg>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* AI diagnosis */}
-          {analysis ? (
-            <div style={{
-              background: 'rgba(139,92,246,0.06)',
-              border: '1px solid rgba(139,92,246,0.18)',
-              borderRadius: 12, padding: '16px 18px',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 9, marginBottom: 14 }}>
-                <div style={{
-                  width: 26, height: 26, borderRadius: '50%',
-                  background: 'linear-gradient(135deg, #7c3aed, #a78bfa)',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
-                  boxShadow: '0 0 12px rgba(124,58,237,0.4)',
-                }}>
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5">
-                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-                  </svg>
-                </div>
-                <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-85)' }}>AI Diagnosis</span>
-                <span style={{ fontSize: 10, color: 'var(--text-28)', marginRight: 'auto' }}>
-                  {analysis.analyzed_at?.slice(11, 19)} · {analysis.model?.split('-')[0]}
-                </span>
-                <CopyButton text={analysis.analysis} />
-              </div>
-              <Markdown text={analysis.analysis} />
-            </div>
-          ) : (
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10,
-              padding: '13px 16px', borderRadius: 12,
-              background: 'var(--bg-025)', border: '1px solid var(--text-08)',
-              fontSize: 13, color: 'var(--text-40)',
-            }}>
-              <div style={{
-                width: 14, height: 14, borderRadius: '50%',
-                border: '2px solid #8b5cf6', borderTopColor: 'transparent',
-                animation: 'spin 0.8s linear infinite', flexShrink: 0,
-              }} />
-              Analysing root cause with AI...
-            </div>
-          )}
+  if (!all.length) return (
+    <div className="page"><div className="headline"><h1>No incidents.</h1>
+      <p className="lede">When something breaks, it appears here with when it began, what was measured and what to check.</p>
+      {!externalSession && <p className="actions"><a className="btn primary" href={href('now')}>Break something to see one</a></p>}</div></div>
+  )
+  return (
+    <div className="page incidents">
+      <p className="lede">{plural(all.length, 'incident')} since {clock(Math.min(...all.map(a => +toDate(a.detected_at))))}{facts.length ? `, ${facts.join(' and ')}` : ''}.</p>
+      <div className="toolbar">
+        <div className="choice" role="group" aria-label="Show">
+          {[['all', 'All'], ['open', 'Open'], ['critical', 'Critical']].map(([id, label]) => <button key={id} aria-pressed={state === id} onClick={() => setState(id)}>{label}</button>)}
         </div>
-      )}
+        <select className="field" aria-label="Kind of incident" value={kind} onChange={e => setKind(e.target.value)}>
+          <option value="">Every kind</option>{Object.entries(KINDS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+        </select>
+        {!demoMode && <div className="exports"><button className="btn small" onClick={() => save('csv')}>Download CSV</button><button className="btn small" onClick={() => save('json')}>Download JSON</button></div>}
+      </div>
+      {problem && <p className="alarm" role="alert">{problem}</p>}
+      <Timeline incidents={all} chosen={chosen?.id} now={now} />
+      <div className="split">
+        <div>
+          <h2>{plural(shown.length, 'incident')}</h2>
+          <ul className="incident-list">{shown.map(a => (
+            <li key={a.id}><a href={href('incidents', a.id)} aria-current={a.id === chosen?.id ? 'true' : undefined} className={isOpen(a) ? 'open' : ''}>
+              <strong>{incidentTitle(a)}</strong><span className="small">{clock(a.detected_at)}, {isOpen(a) ? 'still open' : `over after ${duration(lasted(a, now))}`}</span>
+            </a></li>
+          ))}</ul>
+          {!shown.length && <p className="empty-note">None match these filters.</p>}
+        </div>
+        {chosen && <Detail key={chosen.id} a={chosen} all={all} getTrace={getTrace} analysis={aiAnalyses?.[chosen.id]} now={now} ask={ask} />}
+      </div>
     </div>
   )
 }

@@ -1,357 +1,128 @@
-import { useState, useEffect, useRef } from 'react'
-import { useWebSocket } from './hooks/useWebSocket'
-import Sidebar from './components/Sidebar'
-import Overview from './pages/Overview'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { SESSION_ID, leaveSession, useWebSocket } from './hooks/useWebSocket'
+import { useChat } from './hooks/useChat'
+import { useRoute, go, href } from './lib/route'
+import { byImportance, condition, incidentTitle, isOpen, shortName } from './lib/format'
+import { DRILLS } from './lib/shop'
+import { Finder, Notice, PAGES, PALETTES, TopBar } from './components/Shell'
+import { setTab } from './components/Marks'
+import Landing from './pages/Landing'
+import Now from './pages/Now'
 import Endpoints from './pages/Endpoints'
-import Incidents from './pages/Incidents'
 import BlindSpots from './pages/BlindSpots'
-import Assistant from './pages/Assistant'
-import WelcomeModal from './components/WelcomeModal'
-import SparkField from './components/SparkField'
-import ToastNotifications from './components/ToastNotifications'
-import { Moon, Pointer, Sun } from 'lucide-react'
-import { isOpen } from './anomalyTypes'
-function getInitialTheme() {
-  if (typeof window === 'undefined') return 'dark'
-  const saved = window.localStorage.getItem('sentinel-theme')
-  if (saved === 'light' || saved === 'dark') return saved
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+import Incidents from './pages/Incidents'
+import Ask from './pages/Ask'
+
+const VIEWS = { now: Now, endpoints: Endpoints, 'blind-spots': BlindSpots, incidents: Incidents, ask: Ask }
+const TOUR = Object.keys(DRILLS), TOUR_SECONDS = 25
+
+function usePalette() {
+  const [palette, setPalette] = useState(() => {
+    const saved = localStorage.getItem('sentinel-palette') ?? { light: 'day', dark: 'dusk' }[localStorage.getItem('sentinel-theme')]
+    if (PALETTES.some(p => p[0] === saved)) return saved
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dusk' : 'day'
+  })
+  useEffect(() => { document.documentElement.dataset.palette = palette }, [palette])
+  const choose = useCallback(p => { localStorage.setItem('sentinel-palette', p); setPalette(p) }, [])
+  return [palette, choose]
 }
 
-function AlertBanner({ health }) {
-  const criticals = Object.entries(health).filter(([, s]) => s.status === 'critical')
-  const [dismissed, setDismissed] = useState(false)
-  const prevRef = useRef(0)
-
-  // Re-show banner whenever the critical count increases (new incident)
-  useEffect(() => {
-    if (criticals.length > prevRef.current) setDismissed(false)
-    prevRef.current = criticals.length
-  })  // intentionally no dep array — runs every render, uses ref to compare
-
-  if (criticals.length === 0 || dismissed) return null
-
-  const names = criticals.slice(0, 3).map(([ep]) => ep.replace('/api/', '')).join(', ')
-
-  return (
-    <div style={{
-      position: 'fixed', top: 0, left: 220, right: 0, zIndex: 100,
-      animation: 'alertSlide 0.3s cubic-bezier(0.22,1,0.36,1)',
-    }}>
-      <div style={{
-        background: 'linear-gradient(90deg, rgba(var(--p1-rgb),0.18), rgba(var(--p2-rgb),0.12), rgba(var(--p1-rgb),0.18))',
-        borderBottom: '1px solid rgba(var(--p1-rgb),0.4)',
-        backdropFilter: 'blur(20px)',
-        display: 'flex', alignItems: 'center', gap: 10,
-        padding: '9px 24px',
-      }}>
-        <div style={{
-          width: 6, height: 6, borderRadius: '50%', background: 'var(--p2)', flexShrink: 0,
-          boxShadow: '0 0 8px rgba(var(--p2-rgb),1)', animation: 'pulse 0.9s infinite',
-        }} />
-        <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--p3)', letterSpacing: '0.3px' }}>
-          INCIDENT ACTIVE
-        </span>
-        <span style={{ fontSize: 12, color: 'var(--text-55)' }}>
-          {criticals.length} critical endpoint{criticals.length > 1 ? 's' : ''} detected:
-        </span>
-        <span style={{ fontSize: 12, fontFamily: 'monospace', color: 'var(--p4)', fontWeight: 600 }}>
-          {names}{criticals.length > 3 ? ` +${criticals.length - 3} more` : ''}
-        </span>
-        <div style={{ flex: 1 }} />
-        <button
-          onClick={() => setDismissed(true)}
-          style={{
-            background: 'none', border: 'none', cursor: 'pointer',
-            color: 'var(--text-30)', fontSize: 16, lineHeight: 1,
-            padding: '2px 6px', borderRadius: 4, transition: 'color 0.15s',
-          }}
-          onMouseEnter={e => e.currentTarget.style.color = 'var(--text-70)'}
-          onMouseLeave={e => e.currentTarget.style.color = 'var(--text-30)'}
-        >
-          ✕
-        </button>
-      </div>
-    </div>
-  )
+/** Runs the drills one after another. Lives here so it survives a page change. */
+function useTour(inject) {
+  const timer = useRef(null)
+  const [on, setOn] = useState(false)
+  const stop = useCallback(() => { clearTimeout(timer.current); setOn(false) }, [])
+  const start = useCallback(onError => {
+    const step = i => {
+      if (i < TOUR.length) timer.current = setTimeout(() => step(i + 1), TOUR_SECONDS * 1000)
+      else setOn(false)
+      inject(TOUR[i] ?? 'normal').catch(e => { stop(); onError?.(e.message) })
+    }
+    setOn(true)
+    step(0)
+  }, [inject, stop])
+  useEffect(() => () => clearTimeout(timer.current), [])
+  return { on, start, stop }
 }
 
 export default function App() {
-  const [page, setPage] = useState('overview')
-  const [showWelcome, setShowWelcome] = useState(true)
-  const [theme, setTheme] = useState(getInitialTheme)
   const ws = useWebSocket()
+  const chat = useChat(ws)
+  const { page, item } = useRoute()
+  const [palette, setPalette] = usePalette()
+  const [finding, setFinding] = useState(false)
+  const tour = useTour(ws.injectScenario)
 
-  const isDark = theme === 'dark'
+  // The first visit gets the introduction; after that Sentinel opens on Now.
+  const first = !localStorage.getItem('sentinel-visited') && !SESSION_ID.startsWith('live-')
+  const landing = page === 'about' || (!page && first)
+  const current = VIEWS[page] ? page : 'now'
+  const View = VIEWS[current]
+  useEffect(() => { if (!landing) localStorage.setItem('sentinel-visited', '1') }, [landing])
 
-  const toggleTheme = () => {
-    setTheme(isDark ? 'light' : 'dark')
-  }
+  const incidents = ws.anomalies.filter(isOpen).sort(byImportance)
+  const worst = incidents[0]
+  useEffect(() => {
+    const name = landing ? 'Know what your monitoring would miss' : PAGES.find(p => p[0] === current)[1]
+    setTab(!landing && worst ? `(${incidents.length}) ${incidentTitle(worst)}` : `${name} | Sentinel`, !landing && !!worst)
+  }, [landing, current, worst, incidents.length])
+
+  const main = useRef(null), arrived = useRef(false)
+  useEffect(() => {
+    window.scrollTo(0, 0)
+    if (arrived.current) main.current?.focus({ preventScroll: true })
+    arrived.current = true
+  }, [current, landing])
+
+  const { send } = chat
+  const ask = useCallback(question => { go('ask'); send(question) }, [send])
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    document.documentElement.style.colorScheme = theme
-    window.localStorage.setItem('sentinel-theme', theme)
-  }, [theme])
-
-  useEffect(() => {
-    const move = (e) => {
-      document.documentElement.style.setProperty('--cx', `${e.clientX}px`)
-      document.documentElement.style.setProperty('--cy', `${e.clientY}px`)
-    }
-    window.addEventListener('mousemove', move, { passive: true })
-    return () => window.removeEventListener('mousemove', move)
-  }, [])
-
-  // Keyboard shortcuts: 1-5 for pages, Escape to close welcome
-  useEffect(() => {
-    const PAGE_KEYS = { '1': 'overview', '2': 'endpoints', '3': 'blindspots', '4': 'incidents', '5': 'assistant' }
-    const onKey = (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
-      if (PAGE_KEYS[e.key]) { setPage(PAGE_KEYS[e.key]); return }
-      if (e.key === 'Escape') setShowWelcome(false)
+    if (landing) return
+    const onKey = e => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setFinding(true); return }
+      if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest('input, textarea, select, dialog')) return
+      if (e.key === '/') { e.preventDefault(); setFinding(true) }
+      else if (PAGES[e.key - 1]) go(PAGES[e.key - 1][0])
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [landing])
 
-  const pages = { overview: Overview, endpoints: Endpoints, blindspots: BlindSpots, incidents: Incidents, assistant: Assistant }
-  const Page = pages[page]
+  const { health, coverage, injectScenario, externalSession } = ws
+  const commands = useMemo(() => finding ? [
+    ...PAGES.map(([id, label], i) => ({ name: label, hint: `Page, press ${i + 1}`, run: () => go(id) })),
+    ...Object.entries(health).map(([ep, h]) => ({ name: shortName(ep), hint: `Endpoint, ${condition(h).toLowerCase()}`, run: () => go('endpoints', ep) })),
+    ...(externalSession ? [] : [
+      ...Object.entries(DRILLS).map(([id, d]) => ({ name: d.name, hint: 'Break something', run: () => { tour.stop(); go('now'); injectScenario(id).catch(() => {}) } })),
+      { name: 'Fix it', hint: 'End the drill', run: () => { tour.stop(); injectScenario('normal').catch(() => {}) } },
+    ]),
+    ...PALETTES.map(([id, label]) => ({ name: label, hint: 'Screen brightness', run: () => setPalette(id) })),
+    { name: 'About Sentinel', hint: 'How it works', run: () => go('about') },
+  ] : [], [finding, health, externalSession, injectScenario, setPalette, tour])
 
+  if (landing) return <Landing palette={palette} setPalette={setPalette} />
   return (
-    <div style={{ display: 'flex', minHeight: '100vh', background: 'var(--app-bg)', color: 'var(--app-text)', position: 'relative', overflow: 'hidden', transition: 'background 0.3s ease, color 0.3s ease' }}>
-
-      <SparkField />
-      <div className="cursor-glow" style={{ zIndex: 0 }} />
-
-      {/* Top shimmer — violet to cyan */}
-      <div style={{
-        position: 'fixed', top: 0, left: 220, right: 0, height: 1, zIndex: 2, pointerEvents: 'none',
-        background: 'linear-gradient(90deg, transparent 0%, rgba(var(--p1-rgb),0.7) 25%, rgba(var(--p2-rgb),0.5) 50%, rgba(var(--c1-rgb),0.45) 75%, transparent 100%)',
-        animation: 'lineShimmer 6s ease-in-out infinite',
-      }} />
-
-      {/* Ambient orbs */}
-      <div style={{
-        position: 'fixed', width: 800, height: 800, top: '-18%', left: '5%',
-        background: 'radial-gradient(circle, rgba(var(--p1-rgb),0.12) 0%, transparent 60%)',
-        borderRadius: '50%', pointerEvents: 'none', zIndex: 0,
-        animation: 'drift1 32s ease-in-out infinite',
-      }} />
-      <div style={{
-        position: 'fixed', width: 600, height: 600, bottom: '-8%', right: '0%',
-        background: 'radial-gradient(circle, rgba(var(--c1-rgb),0.07) 0%, transparent 60%)',
-        borderRadius: '50%', pointerEvents: 'none', zIndex: 0,
-        animation: 'drift2 42s ease-in-out infinite',
-      }} />
-      <div style={{
-        position: 'fixed', width: 400, height: 400, bottom: '22%', left: '32%',
-        background: 'radial-gradient(circle, rgba(var(--c2-rgb),0.04) 0%, transparent 60%)',
-        borderRadius: '50%', pointerEvents: 'none', zIndex: 0,
-      }} />
-      <div style={{
-        position: 'fixed', width: 300, height: 300, top: '35%', right: '18%',
-        background: 'radial-gradient(circle, rgba(var(--p1-rgb),0.05) 0%, transparent 60%)',
-        borderRadius: '50%', pointerEvents: 'none', zIndex: 0,
-      }} />
-
-      {/* Grid texture */}
-      <div style={{
-        position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 0,
-        backgroundImage: `
-          linear-gradient(var(--text-03) 1px, transparent 1px),
-          linear-gradient(90deg, var(--text-03) 1px, transparent 1px)
-        `,
-        backgroundSize: '52px 52px',
-      }} />
-
-      <Sidebar page={page} setPage={setPage} anomalyCount={ws.anomalies.filter(isOpen).length} connected={ws.connected} demoMode={ws.demoMode} blindCount={ws.coverage?.totals?.blind ?? 0} endpointCount={Object.keys(ws.health).length} health={ws.health} />
-
-      <AlertBanner health={ws.health} />
-
-      <main style={{ flex: 1, marginLeft: 220, overflowY: 'auto', position: 'relative', zIndex: 1, background: theme === 'dark' ? 'transparent' : 'transparent' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '20px 28px 12px', position: 'sticky', top: 0, zIndex: 3, background: theme === 'dark' ? 'rgba(4,5,13,0.75)' : 'var(--bg-20)', backdropFilter: 'blur(24px)', WebkitBackdropFilter: 'blur(24px)', borderBottom: theme === 'dark' ? 'none' : '1px solid rgba(148,163,184,0.18)' }}>
-          <div>
-            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '1px', textTransform: 'uppercase', color: 'var(--app-muted)', marginBottom: 4 }}>Operations Center</div>
-            <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: '-0.5px', color: 'var(--app-text)' }}>NexusCommerce</div>
-          </div>
-          <div
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            {/* Toggle theme button */}
-            <button
-              onClick={toggleTheme}
-              role="switch"
-              aria-checked={isDark}
-              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              style={{
-                position: "relative",
-                display: "flex",
-                height: "36px",
-                width: "68px",
-                flexShrink: 0,
-                alignItems: "center",
-                borderRadius: "9999px",
-                border: "1px solid",
-                padding: "3px",
-                transition: "all 500ms ease-out",
-                borderColor: isDark
-                  ? "rgba(var(--p2-rgb), 0.25)"
-                  : "rgba(253, 230, 138, 0.7)",
-
-                background: isDark
-                  ? "linear-gradient(to bottom right, #1e1b4b, #2e1065, #0f172a)"
-                  : "linear-gradient(to bottom right, #fffbeb, #f0f9ff, #f5f3ff)",
-
-                boxShadow: isDark
-                  ? "0 0 0 1px rgba(var(--p1-rgb),0.08), 0 4px 16px rgba(76,29,149,0.45)"
-                  : "0 2px 10px rgba(251,191,36,0.28)",
-              }}
-
-            >
-              {/* Ambient stars — dark mode only */}
-              <span
-                style={{
-                  position: "absolute",
-                  left: "10px",
-                  top: "7px",
-                  width: "3px",
-                  height: "3px",
-                  borderRadius: "9999px",
-                  backgroundColor: "#fff",
-                  opacity: isDark ? 0.7 : 0,
-                  transition: "opacity 500ms",
-                }}
-              />
-              <span
-                style={{
-                  position: "absolute",
-                  left: "18px",
-                  top: "13px",
-                  width: "2px",
-                  height: "2px",
-                  borderRadius: "9999px",
-                  backgroundColor: "#fff",
-                  opacity: isDark ? 0.5 : 0,
-                  transition: "opacity 500ms 100ms", // duration + delay
-                }}
-              />
-              <span
-                style={{
-                  position: "absolute",
-                  left: "12px",
-                  top: "19px",
-                  width: "2px",
-                  height: "2px",
-                  borderRadius: "9999px",
-                  backgroundColor: "#fff",
-                  opacity: isDark ? 0.6 : 0,
-                  transition: "opacity 500ms 150ms", // duration + delay
-                }}
-              />
-              {/* Sun rays — light mode only */}
-              <span
-                style={{
-                  position: "absolute",
-                  right: "9px",
-                  top: "50%",
-                  width: "1.5px",
-                  height: "12px",
-                  transform: "translateY(-50%)",
-                  borderRadius: "9999px",
-                  backgroundColor: "#fcd34d", // amber-300
-                  opacity: isDark ? 0 : 0.8,
-                  transition: "opacity 500ms",
-                }}
-              />
-              <span
-                style={{
-                  position: "absolute",
-                  right: "5px",
-                  top: "50%",
-                  width: "12px",
-                  height: "1.5px",
-                  transform: "translateY(-50%)",
-                  borderRadius: "9999px",
-                  backgroundColor: "#fcd34d", // amber-300
-                  opacity: isDark ? 0 : 0.8,
-                  transition: "opacity 500ms",
-                }}
-              />
-              {/* Sliding thumb */}
-              <div
-                style={{
-                  position: "relative",
-                  zIndex: 10,
-                  display: "flex",
-                  width: "26px",
-                  height: "26px",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  borderRadius: "9999px",
-
-                  transform: isDark
-                    ? "translateX(36px)"
-                    : "translateX(0)",
-
-                  background: isDark
-                    ? "linear-gradient(to bottom right, #f1f5f9, #cbd5e1)"
-                    : "linear-gradient(to bottom right, #fcd34d, #fb923c)",
-
-                  boxShadow: isDark
-                    ? "0 2px 8px rgba(0,0,0,0.45), inset 0 1px 1px rgba(255,255,255,0.6)"
-                    : "",
-
-                  transition: "all 500ms ease-out",
-                }}
-              >
-                <Moon
-                  style={{
-                    position: "absolute",
-                    width: "14px",
-                    height: "14px",
-                    color: "#312e81", // indigo-900
-
-                    transform: isDark
-                      ? "rotate(0deg) scale(1)"
-                      : "rotate(-90deg) scale(0)",
-
-                    opacity: isDark ? 1 : 0,
-
-                    transition: "all 300ms",
-                  }}
-                />
-                <Sun
-                  style={{
-                    position: "absolute",
-                    width: "14px",
-                    height: "14px",
-                    color: "#ffffff",
-
-                    transform: isDark
-                      ? "rotate(90deg) scale(0)"
-                      : "rotate(0deg) scale(1)",
-
-                    opacity: isDark ? 0 : 1,
-
-                    transition: "all 300ms",
-                  }}
-                />
-              </div>
-            </button>
-          </div>
-
-        </div>
-        <div key={page} className="page-wrapper" style={{ padding: '0 24px 24px' }}>
-          <div style={{ background: theme === 'dark' ? 'transparent' : 'var(--app-panel-bg)', border: theme === 'dark' ? 'none' : `1px solid var(--app-panel-border)`, borderRadius: 24, boxShadow: theme === 'dark' ? 'none' : `0 18px 44px var(--app-shadow)`, padding: 18, backdropFilter: theme === 'dark' ? 'none' : 'blur(24px)', WebkitBackdropFilter: theme === 'dark' ? 'none' : 'blur(24px)' }}>
-            <Page {...ws} />
-          </div>
-        </div>
+    <>
+      <a className="skip" href="#main" onClick={e => { e.preventDefault(); main.current.focus() }}>Skip to content</a>
+      <TopBar page={current} palette={palette} setPalette={setPalette} open={incidents.length} blind={coverage?.totals?.blind ?? 0}
+              external={externalSession} connected={ws.connected && !ws.demoMode} onSearch={() => setFinding(true)} />
+      {ws.denied ? null : ws.demoMode ? <Notice>The Sentinel server is not answering, so these are made-up readings. It keeps trying to reconnect.</Notice>
+        : !ws.connected && Object.keys(health).length > 0 ? <Notice>Connection lost. The page shows the last readings and is reconnecting.</Notice> : null}
+      {worst && current !== 'now' && current !== 'incidents' && (
+        <Notice kind="bad" action="See what happened" onAction={() => go('incidents', worst.id)}>{incidentTitle(worst)}{incidents.length > 1 && `, and ${incidents.length - 1} more open`}.</Notice>
+      )}
+      <main id="main" ref={main} tabIndex={-1}>
+        {ws.denied ? (
+          <div className="page"><div className="headline" role="alert">
+            <h1>This session is private.</h1>
+            <p className="lede">The key was not accepted. Enter it again from the menu at the top, or go back to the practice shop.</p>
+            <p className="actions"><button className="btn primary" onClick={leaveSession}>Go back to the practice shop</button></p>
+          </div></div>
+        ) : <View {...ws} item={item} chat={chat} ask={ask} tour={tour} />}
       </main>
-
-      {showWelcome && <WelcomeModal onClose={() => setShowWelcome(false)} theme={theme} />}
-      <ToastNotifications anomalies={ws.anomalies} />
-    </div>
+      <footer className="foot small soft"><a href={href('about')}>About Sentinel</a><span>Press <kbd>/</kbd> to find anything, <kbd>1</kbd> to <kbd>5</kbd> to change page</span></footer>
+      <Finder open={finding} onClose={() => setFinding(false)} commands={commands} />
+    </>
   )
 }
