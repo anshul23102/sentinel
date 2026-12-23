@@ -62,7 +62,7 @@ Sentinel has one detection engine and two data sources.
 
 | Data source | What it is | Session ids |
 |---|---|---|
-| **Built-in simulator** | Tidewater, a traffic generator for a fictional online shop (8 endpoints, 5 injectable failure scenarios). This is what the public demo runs, so anyone can break something and watch it get caught. | Any id (the browser generates a UUID) |
+| **Built-in simulator** | Tidewater, a traffic generator for a fictional online shop (8 endpoints, 5 injectable failure scenarios). Anyone who opens Sentinel starts here, and can break something and watch it get caught. | Any id (the browser generates a UUID) |
 | **Real ingestion** (OpenTelemetry traces, or `POST /api/ingest`) | Your own service sends its requests and they go through the same detector, storage, and dashboard. No synthetic traffic is ever mixed in. | Must start with `live-` |
 
 See [Monitoring Your Own API](#monitoring-your-own-api) for the second one.
@@ -374,7 +374,7 @@ Set these in `backend/.env`. Every detection threshold is validated at startup; 
 | `CORS_ORIGINS` | local dev origins | Comma separated browser origins allowed to call the API. Never use `*`. |
 | `ADMIN_API_KEY` | none | Bypasses rate limits when sent as `X-API-Key` |
 | `REQUIRE_API_KEY` | off | Turns the guarded POST routes into a hard lockdown that needs `ADMIN_API_KEY` |
-| `TRUST_PROXY_HEADERS` | off | Only enable behind a reverse proxy that overwrites `X-Forwarded-For` |
+| `TRUST_PROXY_HEADERS` | off | Behind a reverse proxy, where a visitor's address is read from: `true` for `X-Forwarded-For`, `x-real-ip` for `X-Real-IP` (Railway). Only if the proxy overwrites that header |
 | `MAX_SESSIONS` | `500` | Ceiling on concurrent sessions |
 | `SENTINEL_LOG_RPS` | `30` | Simulator requests per second per session; `0` disables the simulator |
 | `SENTINEL_SLO_TARGET` | `0.99` | Success-ratio target behind error budget and burn rate |

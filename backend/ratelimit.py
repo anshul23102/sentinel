@@ -20,7 +20,11 @@ REQUIRE_API_KEY = os.environ.get("REQUIRE_API_KEY", "").lower() in ("1", "true",
 # every request, i.e. bypass the limiter entirely. Only enable this when
 # deployed behind a reverse proxy (Render/Vercel/nginx/etc.) that you've
 # confirmed overwrites X-Forwarded-For rather than appending to it.
-TRUST_PROXY_HEADERS = os.environ.get("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes")
+# Some proxies vouch for another header instead (Railway: X-Real-IP); naming
+# it here, as in TRUST_PROXY_HEADERS=x-real-ip, uses that one and no other.
+_trusted = os.environ.get("TRUST_PROXY_HEADERS", "").strip().lower()
+CLIENT_IP_HEADER = "x-forwarded-for" if _trusted in ("1", "true", "yes") else "x-real-ip" if _trusted == "x-real-ip" else ""
+TRUST_PROXY_HEADERS = bool(CLIENT_IP_HEADER)
 
 def _api_key_matches(request: Request) -> bool:
     """Constant-time comparison — a plain == leaks timing information about
@@ -33,7 +37,7 @@ def _api_key_matches(request: Request) -> bool:
 
 def _client_ip(request: Request) -> str:
     if TRUST_PROXY_HEADERS:
-        forwarded = request.headers.get("x-forwarded-for")
+        forwarded = request.headers.get(CLIENT_IP_HEADER)
         if forwarded:
             return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
