@@ -48,7 +48,7 @@ When diagnosing a fresh issue, look for:
 How to read the data:
 - normal_p50_ms and normal_p95_ms are what each endpoint usually does. Judge slowness against those, never against a generic idea of "fast".
 - "learning": true means there is no baseline yet, so say that rather than guessing.
-- A cascade's "origin" is a statistical estimate (the endpoint that changed most relative to its own normal), not a proven cause.
+- A cascade's "origin" is an estimate, not a proven cause: the endpoint that changed most relative to its own normal, after setting aside callers whose trouble is accounted for by something they call.
 - "Blind spots" lists failures Sentinel could NOT detect in time at the moment. When asked whether everything is fine, a healthy endpoint with a blind spot is "nothing seen, but this would be missed", not "fine".
 - Separate what the numbers show from what you infer. If the logs do not show a cause, say what to check to find it.""" + SYSTEM_PROMPT_ADDENDUM
 

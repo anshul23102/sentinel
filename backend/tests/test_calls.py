@@ -1,5 +1,7 @@
 """Which endpoint calls which, worked out from traces that arrive in pieces."""
+import re
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -8,6 +10,11 @@ import calls
 import main
 import otlp
 import state
+
+@pytest.fixture
+def sid():
+    return f"live-{uuid.uuid4()}"     # only real services learn from traces
+
 
 TRACE = "0af7651916cd43dd8448eb211c80319c"
 SERVER, CLIENT = 2, 3
@@ -56,6 +63,11 @@ def test_services_that_export_apart_keep_the_same_traces(monkeypatch):
     ids = [uuid.uuid4().hex for _ in range(200)]
     one, two = ({t: {side: (None, None)} for t in order} for side, order in (("a", ids), ("b", ids[::-1])))
     assert len(calls.sample(one)) == 20 and calls.sample(one).keys() == calls.sample(two).keys()
+
+
+async def test_the_practice_shop_has_the_same_calls_on_both_sides():
+    source = (Path(__file__).parents[2] / "frontend/src/lib/shop.js").read_text().split("export const CALLS = [")[1].split("\n]")[0]
+    assert sorted(map(list, re.findall(r"\['([^']+)', '([^']+)'\]", source))) == await calls.known("demo-1")
 
 
 async def test_parts_of_a_trace_are_joined_in_any_order(sid):

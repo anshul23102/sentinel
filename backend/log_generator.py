@@ -44,6 +44,15 @@ ENDPOINTS = [
     ("/api/users/profile", "GET",  "user-service"),
 ]
 
+# Who calls whom in the practice shop: (caller, called). The dashboard has the
+# same list in lib/shop.js, for when there is no server; a test compares them.
+CALLS = [
+    ("/api/users/profile", "/api/auth/login"), ("/api/search", "/api/products"),
+    ("/api/cart", "/api/products"), ("/api/inventory", "/api/products"),
+    ("/api/checkout", "/api/auth/login"), ("/api/checkout", "/api/cart"),
+    ("/api/checkout", "/api/inventory"), ("/api/orders", "/api/checkout"),
+]
+
 # Traffic weights: product browsing is 25%, search 22%, rare profile visits 3%
 ENDPOINT_WEIGHTS = [25, 22, 15, 14, 10, 8, 4, 2]
 
@@ -82,7 +91,7 @@ SCENARIOS = {
             "Out of memory: Kill process — Killed process (java) total-vm:4096MB",
             "java.lang.OutOfMemoryError: GC overhead limit exceeded",
             "java.lang.OutOfMemoryError: Java heap space",
-            "ENOMEM: cannot allocate memory — search index cache eviction failed",
+            "ENOMEM: cannot allocate memory — product cache eviction failed",
         ],
     },
     "rate_limit_cascade": {

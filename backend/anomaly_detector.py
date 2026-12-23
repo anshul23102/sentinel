@@ -19,6 +19,7 @@ import numpy as np
 from redis.exceptions import LockError
 from sklearn.ensemble import IsolationForest
 
+import calls
 import state
 from config import (
     ANOMALY_ERROR_RATE_CLEAR_THRESHOLD,
@@ -286,17 +287,60 @@ async def get_health_snapshot(sid: str) -> dict:
 
 
 # cross-endpoint -------------------------------------------------------------
-def rank_origins(incidents: dict[str, dict]) -> list[tuple[str, float]]:
+# A dependency accounts for its caller's trouble when it added at least this
+# share of the time or errors the caller gained. Chosen on real incidents, see
+# scripts/benchmark_real_data.py. Without it, a dependency that is a few
+# milliseconds slower would take the blame for a caller that is broken itself.
+EXPLAINS_SHARE = 0.1
+
+
+def _follow(links: dict[str, set[str]], start: str) -> set[str]:
+    """Everything reachable from `start`, without `start` itself."""
+    seen, queue = set(), [start]
+    while queue:
+        for name in links.get(queue.pop(), ()):
+            if name not in seen:
+                seen.add(name)
+                queue.append(name)
+    return seen - {start}
+
+
+def _accounts_for(incidents: dict[str, dict], pairs) -> dict[str, set[str]]:
+    """{endpoint: the callers, near or far, whose trouble it can account for}"""
+    needs: dict[str, set[str]] = {}
+    for caller, called in pairs:
+        needs.setdefault(caller, set()).add(called)
+
+    def added(ep: str) -> tuple[float, float]:
+        i = incidents[ep]
+        return max(0.0, i["p95"] - i["baseline_p95"]), max(0.0, i["error_rate"] - i["baseline_error_rate"])
+
+    victims: dict[str, set[str]] = {}
+    for caller in incidents:
+        slower, failing = added(caller)
+        for called in _follow(needs, caller) & incidents.keys():
+            its_slower, its_failing = added(called)
+            if (slower > 5 and its_slower >= EXPLAINS_SHARE * slower) or (failing > 0.02 and its_failing >= EXPLAINS_SHARE * failing):
+                victims.setdefault(called, set()).add(caller)
+    return {ep: _follow(victims, ep) for ep in incidents}
+
+
+def rank_origins(incidents: dict[str, dict], pairs=()) -> list[tuple[str, float, list[str]]]:
     """Order simultaneously failing endpoints by how likely each is to be where
-    the trouble started: the one whose p95 (or error rate) grew most RELATIVE
-    TO ITS OWN NORMAL. Callers of a broken service also slow down, but they
-    were slower to begin with, so their relative change is smaller. Returns
-    (endpoint, growth factor), most likely origin first."""
+    the trouble started. An endpoint whose trouble is accounted for by one it
+    calls is a victim, so it comes after those that are not. Within each group
+    the one whose p95 (or error rate) grew most RELATIVE TO ITS OWN NORMAL is
+    first: callers of a broken service also slow down, but they were slower to
+    begin with. `pairs` are (caller, called). Returns (endpoint, growth factor,
+    callers it accounts for), most likely origin first."""
     def growth(i: dict) -> float:
         latency = max(i["p95"], 5.0) / max(i["baseline_p95"], 5.0)
         errors = (i["error_rate"] + 0.02) / (i["baseline_error_rate"] + 0.02)
         return max(latency, errors)
-    return sorted(((ep, growth(i)) for ep, i in incidents.items()), key=lambda x: -x[1])
+    callers = _accounts_for(incidents, pairs)
+    # Endpoints that call each other in a circle account for one another; that makes neither a victim.
+    victim = {ep: any(ep in hit and other not in callers[ep] for other, hit in callers.items()) for ep in incidents}
+    return sorted(((ep, growth(i), sorted(callers[ep])) for ep, i in incidents.items()), key=lambda x: (victim[x[0]], -x[1]))
 
 
 async def run_anomaly_scan(sid: str, broadcast_fn, watching_since: float = 0.0) -> list[dict]:
@@ -326,28 +370,37 @@ async def _cascade(sid: str, incidents: dict[str, dict], total: int, broadcast_f
         return None
     if len(incidents) < 2 or not serious:
         return None
-    ranked = rank_origins(incidents)
-    origin, factor = ranked[0]
-    names = [ep for ep, _ in ranked]
+    ranked = rank_origins(incidents, await calls.known(sid))
+    origin, factor, callers = ranked[0]
+    names = [ep for ep, *_ in ranked]
     basis = "its own normal" if incidents[origin].get("learned", True) else "its first readings (normal not learned yet)"
     share = round(len(names) / max(total, 1), 2)
-    # How far the leader is ahead of the runner-up, as a share of the two.
-    lead = round(factor / (factor + ranked[1][1]), 2)
+    # How far the leader is ahead of the strongest rival, as a share of the two.
+    # Callers whose trouble it accounts for are no rivals.
+    rival = max((change for ep, change, _ in ranked[1:] if ep not in callers), default=None)
+    lead = round(factor / (factor + rival), 2) if rival else 0.95
+    if callers:
+        listed = ", ".join(callers[:3]) + (", ..." if len(callers) > 3 else "")
+        why = f"It changed {factor:.1f}x from {basis}, and it can account for the trouble in {listed}, which {'relies' if len(callers) == 1 else 'rely'} on it."
+        signal = f"Changed {factor:.1f}x from {basis}, and can account for {listed} through the calls between them"
+    else:
+        why = f"It changed most relative to {basis} ({factor:.1f}x)."
+        signal = f"Changed {factor:.1f}x from {basis}; next is {ranked[1][0]} at {ranked[1][1]:.1f}x"
     anomaly = {
         "detected_at": _timestamp(),
         "anomaly_type": "cascade_failure",
         "severity": "critical",
         "endpoint": "multiple",
         "description": (f"{len(names)} endpoints are failing together ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''}). "
-                        f"Most likely origin: {origin}, which changed most relative to {basis} ({factor:.1f}x)."),
+                        f"Most likely origin: {origin}. {why}"),
         "root_cause_chain": [
-            {"step": 1, "component": f"Likely origin: {origin}", "confidence": lead,
-             "signal": f"Changed {factor:.1f}x from {basis}; next is {ranked[1][0]} at {ranked[1][1]:.1f}x"},
+            {"step": 1, "component": f"Likely origin: {origin}", "confidence": lead, "signal": signal},
             {"step": 2, "component": "Affected endpoints", "confidence": share,
              "signal": f"{', '.join(names)} ({len(names)} of {total} monitored)"},
         ],
         "affected_endpoints": names,
         "origin": origin,
+        "accounts_for": callers,
     }
     await state.set_active_anomaly(sid, key, anomaly)
     return anomaly

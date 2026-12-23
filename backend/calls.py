@@ -9,6 +9,8 @@ import json
 import zlib
 
 import state
+from log_generator import CALLS as SHOP_CALLS
+from session_manager import is_live_session
 
 TRACE_SECONDS  = 120        # how long to wait for the other parts of a trace
 MAX_SPANS      = 2000       # kept per batch; connections repeat, so a sample finds them
@@ -81,5 +83,7 @@ async def learn(sid: str, traces: Traces, endpoints: set[str]) -> bool:
 
 async def known(sid: str) -> list[list[str]]:
     """[caller, called] pairs, in a steady order."""
+    if not is_live_session(sid):
+        return sorted(map(list, SHOP_CALLS))
     since = state.now() - FORGET_SECONDS
     return sorted(json.loads(call) for call in await state.get_client().zrangebyscore(_key(sid), since, "+inf"))
