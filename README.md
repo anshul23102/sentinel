@@ -121,7 +121,7 @@ There are no fixed latency limits to tune. Each endpoint is compared with its ow
 | **Errors** | Are more requests failing than usual? | The same test on 4xx and 5xx, in a sensitive version for small lasting rises and a fast version for outages |
 | **Fixed failure limit** (15% by default) | Is it failing no matter what is "normal"? | 5xx, 408 and 429 over the last minute. Works from the first requests, before a normal is known. |
 | **Traffic volume** | Did requests stop, or flood in? | A daily profile with a recent offset, plus a test for how unlikely a run of empty minutes is. An endpoint that nobody can reach produces no slow requests and no errors, so no other layer can see it. |
-| **Cascade and origin** | Several endpoints fail: where did it start? | Ranks them by how far each moved from its own normal, not by which is slowest |
+| **Cascade and origin** | Several endpoints fail: where did it start? | Sets aside callers whose trouble is explained by something they call, then ranks by how far each moved from its own normal, not by which is slowest |
 | **Isolation Forest** | Is the combination of latency, errors and traffic unusual? | Supporting evidence on an alert, never an alert by itself |
 | **Holt smoothing** | Where is latency heading in the next seconds? | Short forecast for the dashboard |
 | **SLO error budget and burn rate** | How urgent is it? | Standard SRE accounting, 99% target by default |
@@ -147,7 +147,8 @@ Measured on public data with `backend/scripts/benchmark_real_data.py`, which exp
 | Previous | 80% (chance 81%) | 86% (chance 3%) | 69% (chance 11%) |
 | False alerts per service-hour | 2.11 | 0.06 | 0.04 |
 | Previous | 16.72 | 0.26 | 1.14 |
-| Origin named correctly, of detected faults | 77% (chance 10%) | 96% (chance 12%) | 67% (chance 4%) |
+| Origin named correctly, of detected faults | 80% (chance 10%) | 96% (chance 12%) | 67% (chance 4%) |
+| Same, without knowing who calls whom | 77% | 96% | 67% |
 | Median time to first alert | 28 s | 25 s | 32 s |
 
 Alert on the faulty service, by type of fault:
@@ -167,6 +168,8 @@ The previous detector caught more CPU and disk faults on Train Ticket (52% and 4
 | Metric detector | 44% | 0.10 | 68% |
 | Rolling robust z-score, cutoff 3.5 | 71% | 9.09 | 3% |
 | Rolling robust z-score, cutoff 15 | 39% | 0.20 | 47% |
+
+The origin is ranked with the published call map of Online Boutique and Sock Shop; Train Ticket is ranked without one. Changing the origin again later in an incident was tried too, and did not make it more accurate, so Sentinel names it once.
 
 How far to trust this: settings were chosen on other Online Boutique repeats and the other half of the KPI metrics. Sock Shop was looked at during development; Train Ticket was never used to choose a setting. It and the held-out Online Boutique repeats have been measured after each finished version, so they are no longer completely unseen. RCAEval publishes percentiles per second, so single requests are redrawn from them.
 
@@ -437,7 +440,7 @@ Stated plainly, because they shape how to read the results.
 
 - **Faults that do not change latency, errors or traffic are invisible.** Sentinel sees requests, not CPU, disk or memory. The CPU and disk rows above show it.
 - **It needs a minute to learn.** Until an endpoint has 60 requests over 60 seconds, only the fixed failure limit applies.
-- **Origin ranking is a statistical hint**, not proof. It knows nothing about which service calls which.
+- **Origin ranking is a statistical hint**, not proof. It knows which endpoint calls which only for services that send traces, and it can only name endpoints it monitors, not a database or a network behind them.
 - **The traffic layer needs two days** of real history (6 minutes in the demo, whose day lasts 3 minutes).
 - **The demo data is synthetic**, and the simulated failures are easier to find than real ones.
 - **Only registered sessions are private.** For any other, the session id is an identifier, not a credential. Treat it like an unlisted URL.

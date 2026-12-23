@@ -22,7 +22,7 @@ export const CALLS = [
 
 export const DRILLS = {
   db_slowdown:        { name: 'Database runs out of connections', hits: 'Checkout, orders and cart' },
-  memory_leak:        { name: 'Search server runs out of memory', hits: 'Search and products' },
+  memory_leak:        { name: 'Product server runs out of memory', hits: 'Search and products' },
   rate_limit_cascade: { name: 'Login provider turns us away',     hits: 'Login and profile' },
   network_partition:  { name: 'Warehouse cannot be reached',      hits: 'Checkout and inventory' },
 }

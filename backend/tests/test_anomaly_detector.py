@@ -140,9 +140,47 @@ def test_origin_is_the_largest_relative_change_not_the_slowest_endpoint():
     def incident(p95, normal, errors=0.0):
         return {"p95": p95, "baseline_p95": normal, "error_rate": errors, "baseline_error_rate": 0.0}
     ranked = rank_origins({"/frontend": incident(2000, 400), "/db-api": incident(900, 30), "/cart": incident(300, 100)})
-    assert [ep for ep, _ in ranked] == ["/db-api", "/frontend", "/cart"]
+    assert [ep for ep, *_ in ranked] == ["/db-api", "/frontend", "/cart"]
     ranked = rank_origins({"/slow": incident(200, 100), "/failing": incident(30, 30, errors=0.9)})
     assert ranked[0][0] == "/failing"
+
+
+def _trouble(p95, normal, errors=0.0):
+    return {"p95": p95, "baseline_p95": normal, "error_rate": errors, "baseline_error_rate": 0.0}
+
+
+CHAIN = [("/trips", "/book"), ("/book", "/seats"), ("/book", "/pay")]
+
+
+def test_a_caller_that_looks_worse_is_not_blamed_for_what_it_calls():
+    incidents = {"/trips": _trouble(400, 200), "/book": _trouble(900, 100, 0.4), "/seats": _trouble(150, 30, 0.1)}
+    assert rank_origins(incidents)[0][0] == "/book"
+    ranked = rank_origins(incidents, CHAIN)
+    assert ranked[0][0] == "/seats" and ranked[0][2] == ["/book", "/trips"]
+    # /book is missing from the incidents, and the far caller is still understood
+    assert rank_origins({"/trips": _trouble(900, 100), "/seats": _trouble(150, 30)}, CHAIN)[0][0] == "/seats"
+
+
+def test_a_slightly_slower_dependency_does_not_take_the_blame():
+    assert rank_origins({"/book": _trouble(2000, 100), "/pay": _trouble(40, 30)}, CHAIN)[0][0] == "/book"
+    assert rank_origins({"/book": _trouble(100, 100, 0.9), "/pay": _trouble(40, 30)}, CHAIN)[0][0] == "/book"
+
+
+def test_calls_in_a_circle_and_unrelated_endpoints_still_get_an_order():
+    circle = [("/a", "/b"), ("/b", "/a"), ("/c", "/a")]
+    ranked = rank_origins({"/a": _trouble(200, 100), "/b": _trouble(400, 100), "/c": _trouble(900, 100)}, circle)
+    assert [ep for ep, *_ in ranked] == ["/b", "/a", "/c"]
+    assert rank_origins({"/x": _trouble(200, 100), "/y": _trouble(400, 100)}, circle)[0] == ("/y", 4.0, [])
+
+
+@pytest.mark.asyncio
+async def test_the_shop_blames_what_the_others_rely_on(world, sid):
+    ok = {"/api/inventory": (72.0, 0.0, 200, 10), "/api/checkout": (72.0, 0.0, 200, 10), "/api/products": HEALTHY}
+    await world.run(80, ok)
+    found = await world.run(20, {**ok, "/api/inventory": (900.0, 0.0, 200, 10), "/api/checkout": (1400.0, 0.0, 200, 10)}, scan_every=5)
+    cascade = next(a for a in found if a["anomaly_type"] == "cascade_failure")
+    assert cascade["origin"] == "/api/inventory" and cascade["accounts_for"] == ["/api/checkout"]
+    assert "the trouble in /api/checkout, which relies on it" in cascade["description"]
 
 
 @pytest.mark.asyncio

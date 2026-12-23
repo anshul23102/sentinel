@@ -44,6 +44,14 @@ from request_detector import RequestDetector  # noqa: E402
 BEFORE, WARMUP, AFTER = 720, 120, 360   # most seconds used before the fault, of which warm-up, and after it
 RANK_AFTER = 30                         # seconds after the first alert at which the origin is ranked
 MAX_PER_SECOND = 40
+# Who calls whom, from the published architecture of each application. Train
+# Ticket's is not listed, so its origins are ranked without it.
+CALLS = {
+    "RE1-OB": {"frontend": "adservice cartservice checkoutservice currencyservice productcatalogservice recommendationservice shippingservice",
+               "checkoutservice": "cartservice currencyservice emailservice paymentservice productcatalogservice shippingservice",
+               "recommendationservice": "productcatalogservice"},
+    "RE1-SS": {"front-end": "catalogue carts user orders", "orders": "carts user payment shipping"},
+}
 FAULTS = ("cpu", "mem", "disk", "delay", "loss")
 # (p50, p90, requests, errors) column endings used by the RCAEval files. Seconds.
 COLUMNS = (
@@ -103,9 +111,11 @@ def _redraw(p50, p90, counts, errors, rng):
 def run_case(folder: str) -> dict:
     guilty, fault = os.path.basename(os.path.dirname(folder)).rsplit("_", 1)
     clock, services = load_case(folder)
+    known = CALLS.get(os.path.basename(os.path.dirname(os.path.dirname(folder))), {})
+    calls = [(caller, called) for caller, needs in known.items() for called in needs.split()]
     detectors = {s: RequestDetector() for s in services}
     ready = clock[0] + WARMUP       # some recordings start less than BEFORE seconds ahead of the fault
-    early, hits, origin = 0, [], None
+    early, hits, origin, unaided = 0, [], None, None
     for i, now in enumerate(clock.tolist()):
         for service, (latencies, failed) in services.items():
             for event in detectors[service].update(now, latencies[i], failed[i]):
@@ -116,10 +126,11 @@ def run_case(folder: str) -> dict:
                         hits.append((now, service))
         if hits and origin is None and now >= hits[0][0] + RANK_AFTER:
             open_now = {s: incident for s, d in detectors.items() if (incident := d.incident())}
-            origin = rank_origins(open_now)[0][0] if open_now else ""
+            origin = rank_origins(open_now, calls)[0][0] if open_now else ""
+            unaided = rank_origins(open_now)[0][0] if open_now else ""
     return {"fault": fault, "services": len(services), "early": early, "healthy_hours": -ready / 3600 * len(services), "detected": bool(hits),
             "own": any(s == guilty for _, s in hits), "delay": hits[0][0] if hits else None,
-            "origin": None if not hits else origin == guilty}
+            "origin": None if not hits else origin == guilty, "unaided": None if not hits else unaided == guilty}
 
 
 def rcaeval(root: str, runs: str, pool) -> None:
@@ -141,6 +152,7 @@ def rcaeval(root: str, runs: str, pool) -> None:
     if detected:
         print(f"  origin named correctly       {statistics.mean(c['origin'] for c in detected):4.0%}   chance "
               f"{statistics.mean(1 / c['services'] for c in detected):4.0%}   (of detected incidents)")
+        print(f"    without knowing the calls  {statistics.mean(c['unaided'] for c in detected):4.0%}")
         print(f"  median time to detect        {statistics.median(c['delay'] for c in detected):.0f} s")
     print(f"  false alerts                 {rate:.2f} per service-hour")
     by_fault = defaultdict(list)

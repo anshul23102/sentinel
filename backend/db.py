@@ -154,7 +154,7 @@ async def bulk_insert_logs(session_id: str, logs: list[dict]):
         ])
 
 # What an incident carries beyond its own columns, kept so it reads the same after a reload.
-DETAIL_KEYS = ("affected_endpoints", "origin", "started_seconds_ago")
+DETAIL_KEYS = ("affected_endpoints", "origin", "accounts_for", "started_seconds_ago")
 
 async def insert_anomaly(session_id: str, anomaly: dict) -> int:
     async with _pool.acquire() as conn:

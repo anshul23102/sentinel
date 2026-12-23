@@ -4,7 +4,7 @@ import Markdown from '../components/Markdown'
 import { useNow } from './Now'
 import { sessionHeaders } from '../hooks/useWebSocket'
 import { href } from '../lib/route'
-import { KINDS, byImportance, clock, duration, incidentTitle, isOpen, lasted, median, percent, plural, shortName, toDate } from '../lib/format'
+import { KINDS, byImportance, clock, duration, incidentTitle, isOpen, lasted, list, median, percent, plural, shortName, toDate } from '../lib/format'
 
 const API = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
 
@@ -97,7 +97,7 @@ function Detail({ a, all, analysis, now, ask, getTrace }) {
       </dl>
 
       {group && a.affected_endpoints && <section><h2>Where it spread</h2>
-        <p>{a.origin && <>Most likely started in <a href={href('endpoints', a.origin)}>{shortName(a.origin)}</a>, which changed the most compared with its own normal. </>}
+        <p>{a.origin && <>Most likely started in <a href={href('endpoints', a.origin)}>{shortName(a.origin)}</a>, {a.accounts_for?.length ? `which ${list(a.accounts_for.map(shortName))} ${a.accounts_for.length === 1 ? 'relies' : 'rely'} on` : 'which changed the most compared with its own normal'}. </>}
           Also affected: {a.affected_endpoints.filter(e => e !== a.origin).map((e, i) => <span key={e}>{i > 0 && ', '}<a href={href('endpoints', e)}>{shortName(e)}</a></span>)}.</p></section>}
 
       <section><h2>What Sentinel measured</h2>
