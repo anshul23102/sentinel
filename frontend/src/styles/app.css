@@ -3,7 +3,7 @@
 .brand { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--ink); text-decoration: none; }
 .brand .display { font-size: 1.875rem; line-height: 1; }
 .topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 0.75rem 1.75rem; padding: 0.6rem 2rem; background: var(--bg); border-bottom: 1.5px solid var(--line); }
-.topbar nav { display: flex; gap: 0.25rem; }
+.topbar nav { position: relative; display: flex; gap: 0.25rem; }
 .topbar nav a { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.4rem 0.75rem; border-radius: 6px; color: var(--soft); font-weight: 650; text-decoration: none; white-space: nowrap; }
 .topbar nav a:hover { color: var(--ink); }
 .topbar nav a[aria-current] { background: var(--light); color: var(--on-light); }
@@ -147,6 +147,33 @@ table { width: 100%; border-collapse: collapse; }
 .moment-name.over { color: var(--ink); }
 
 @media (hover: none) { .hover-only { display: none; } }
+
+/* What depends on what */
+.map { display: grid; gap: 1rem; }
+.map figure { border-radius: 10px; background: var(--sea); color: var(--on-sea); overflow: hidden; }
+.map svg { display: block; width: 100%; height: auto; }
+.map figcaption { display: grid; grid-template-columns: minmax(0, 1fr) 21rem; gap: 0.35rem 3rem; padding: 1rem 1.5rem 1.25rem; background: var(--sea-deep); color: var(--on-sea-soft); }
+.map .meaning { min-height: 3.2em; max-width: 70ch; }
+.map .meaning strong { color: var(--on-sea); }
+.map .way { fill: none; stroke: var(--sea-line); stroke-width: 1.75; }
+.map .traffic { fill: none; stroke: var(--on-sea-soft); stroke-width: 5; stroke-linecap: round; stroke-dasharray: 0 34; animation: sail 1.7s linear infinite; }
+@keyframes sail { to { stroke-dashoffset: -34; } }
+.map .tip path { fill: var(--sea-line); }
+.map .bad .way { stroke: var(--alarm-bright); } .map .bad .traffic { stroke: var(--alarm-bright); } .map .tip.bad path { fill: var(--alarm-bright); }
+.map .on .way { stroke: var(--light); stroke-width: 2.5; } .map .on .traffic { stroke: var(--light); } .map .tip.on path { fill: var(--light); }
+.map .port { cursor: pointer; outline: none; }
+.map .port, .map .route { transition: opacity 160ms; }
+.map .faded { opacity: 0.3; }
+.map .grab { fill: transparent; }
+.map .light { fill: var(--light); transition: r 600ms ease-out; }
+.map .bad .light { fill: var(--alarm-bright); }
+.map .unknown .light { fill: var(--sea-deep); stroke: var(--on-sea-soft); stroke-width: 2; }
+.map .halo { fill: none; stroke: var(--on-sea); stroke-width: 2.5; }
+.map text { fill: var(--on-sea); font-size: 17px; font-weight: 650; text-anchor: middle; paint-order: stroke; stroke: var(--sea); stroke-width: 5px; stroke-linejoin: round; }
+.map .say { font-size: 15px; fill: var(--on-sea-soft); }
+.map .bad .say { fill: var(--alarm-bright); }
+.map .port:focus-visible text { text-decoration: underline; }
+@media (max-width: 44rem) { .map text { font-size: 14px; } .map .say { font-size: 12px; } .map figcaption { grid-template-columns: minmax(0, 1fr); } .map .meaning { min-height: 6em; } }
 
 /* Rewinding */
 .replay { display: grid; grid-template-columns: auto minmax(0, 1fr) 17rem; gap: 1.25rem; align-items: center; min-height: 3rem; }
