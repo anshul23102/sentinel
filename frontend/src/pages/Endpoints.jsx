@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Spark } from '../components/Charts'
 import Requests from '../components/Requests'
+import DependencyMap from '../components/DependencyMap'
 import { Icon } from '../components/Marks'
 import { FAULTS, reason } from '../lib/faults'
 import { ABOUT, CALLS } from '../lib/shop'
@@ -77,7 +78,7 @@ function Detail({ ep, h, coverage, anomalies, healthHistory, recentLogs, externa
 }
 
 export default function Endpoints(props) {
-  const { health, coverage, item } = props
+  const { health, coverage, item, anomalies, externalSession } = props
   const [find, setFind] = useState('')
   const [sort, setSort] = useState('trouble')
   if (item && health[item]) return <Detail {...props} ep={item} h={health[item]} external={props.externalSession} />
@@ -98,6 +99,7 @@ export default function Endpoints(props) {
         <p className="lede">Each one is judged against its own usual speed, never against a fixed limit. The dot should sit inside its band.</p>
       </div>
       {item && <p role="status">There is no traffic for {item} right now.</p>}
+      {!externalSession && all.length > 0 && <DependencyMap health={health} origin={anomalies.filter(isOpen).sort(byImportance).find(a => a.origin)?.origin} />}
       <div className="toolbar">
         <input className="field" type="search" value={find} onChange={e => setFind(e.target.value)} placeholder="Find an endpoint" aria-label="Find an endpoint" />
         <div className="choice" role="group" aria-label="Sort by">

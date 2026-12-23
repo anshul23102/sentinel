@@ -250,6 +250,7 @@ The interface is drawn like a lighthouse on a sea chart, because that is what Se
 - **Rewind** the last five minutes: the headline, the disc, the endpoints and the charts all show the moment you pick. The server rebuilds it from the stored requests (`GET /api/replay`), so it works right after the page opens.
 - **Drills** break the practice shop and time how long Sentinel takes to notice.
 - **Endpoints** puts every endpoint on one scale: its speed compared with its own usual speed.
+- **What depends on what** maps which endpoint calls which. Point at one to see everything that would go down with it. During an incident the map marks where it started and what is next in line. It is drawn for the practice shop only, because Sentinel does not yet read calls between services from real traces.
 - **Blind spots** answers "if this broke, would we know?" and shows the smallest failure each endpoint would report, and why.
 - **Incidents** shows when each one began, was noticed and recovered, with the measurements around it. Those are stored with the incident, so they are still there after the requests are pruned. CSV and JSON export.
 - **Ask** is a streaming assistant that is given the live state.
