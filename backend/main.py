@@ -13,13 +13,14 @@ from typing import Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, Path, Request, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, delete_session_data, save_analysis, get_releases, get_services  # noqa: E402
+from db import init_db, ping as db_ping, bulk_insert_logs, get_recent_logs, get_recent_anomalies, get_endpoint_stats, get_timeseries, insert_anomaly, prune_old_logs, prune_old_anomalies, prune_abandoned, delete_session_data, save_analysis, get_releases, get_services  # noqa: E402
 from log_generator import run_generator, set_scenario, get_current_scenario, SCENARIOS  # noqa: E402
 from anomaly_detector import process_log_batch, get_health_snapshot, restore_learned, run_anomaly_scan, save_learned  # noqa: E402
 from ai_agent import analyze_anomaly, chat, chat_stream, generate_incident_report  # noqa: E402
@@ -126,7 +127,7 @@ async def relay_events():
 # Bound the shape so a hostile caller can't hand this process an arbitrarily
 # large or control-character-laden key that ends up embedded in Redis keys
 # and Postgres rows on every downstream write.
-_SID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 # Every unauthenticated caller can mint a brand-new session id and get one
 # for free — that's the point, for anonymous demo visitors. But an unbounded
@@ -146,7 +147,7 @@ async def get_session_id(request: Request, x_session_id: Optional[str] = Header(
     request; a caller with no header (curl, a fresh test) gets a fresh
     ephemeral session rather than falling into one shared global world."""
     sid = x_session_id or str(uuid.uuid4())
-    if not _SID_PATTERN.match(sid):
+    if not _SID_PATTERN.fullmatch(sid):
         raise HTTPException(400, "Invalid session id")
     if not session_manager.key_accepted(sid, x_session_key):
         await _wrong_key_limit(request)
@@ -301,10 +302,21 @@ async def _cleanup_session(sid: str):
         return   # still open on another worker: its data is not ours to delete
     await delete_session_data(sid)
 
+async def sweep_loop(every: float = 3600):
+    """The reaper only knows the sessions of this process, so whatever a restart
+    left behind is removed here. Without it, that data would stay forever."""
+    while True:
+        try:
+            await prune_abandoned(list(session_manager.LIVE_KEYS))
+        except Exception as exc:
+            print(f"[session] could not remove abandoned data: {type(exc).__name__}: {exc}", flush=True)
+        await asyncio.sleep(every)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
     reaper = asyncio.create_task(session_manager.reaper_loop(_cleanup_session))
+    sweeper = asyncio.create_task(sweep_loop())
     supervisor.register("relay_events", relay_events)
     await supervisor.start_task("relay_events")
     # Registered services are watched from the first second, not from the first
@@ -317,11 +329,40 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         reaper.cancel()
+        sweeper.cancel()
         await supervisor.stop_task("relay_events")
         await supervisor.shutdown()
         coverage.shutdown()
 
 app = FastAPI(title="Sentinel — API Intelligence Platform", lifespan=lifespan)
+
+@app.exception_handler(RequestValidationError)
+async def refuse_input(request: Request, exc: RequestValidationError):
+    """Say what is wrong without repeating the input: a value like Infinity has
+    no JSON form, so repeating it turned a refusal into a server error."""
+    return JSONResponse({"detail": [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]}, status_code=422)
+
+class BodyLimit:
+    """Refuse a request body over the largest size any route accepts, before it
+    is read into memory. Ingest applies their own, tighter limits."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        size = 0
+
+        async def counted():
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > MAX_OTLP_BODY_BYTES:
+                raise HTTPException(413, f"Request body too large (max {MAX_OTLP_BODY_BYTES} bytes)")
+            return message
+        await self.app(scope, counted, send)
+
+app.add_middleware(BodyLimit)
 
 # CORS_ORIGINS: comma-separated allowlist. Defaults to local dev only —
 # a deployed frontend must set this explicitly rather than relying on "*",
@@ -490,7 +531,7 @@ async def rehearse(req: RehearseRequest, sid: str = Depends(get_session_id)):
 
 class ScenarioRequest(BaseModel):
     scenario: str
-    intensity: float = 1.0
+    intensity: float = Field(1.0, ge=0.1, le=2, allow_inf_nan=False)
 
 @app.post("/api/scenario", dependencies=[Depends(rate_limit("scenario", limit=20, window_seconds=60)), Depends(require_api_key)])
 async def inject_scenario(req: ScenarioRequest, sid: str = Depends(get_session_id)):
@@ -515,7 +556,7 @@ async def inject_scenario(req: ScenarioRequest, sid: str = Depends(get_session_i
 
 class ChatRequest(BaseModel):
     message: str = Field(..., max_length=2000)
-    history: list[dict] = []
+    history: list[dict] = Field([], max_length=100)
 
 @app.post("/api/chat", dependencies=[Depends(rate_limit("chat", limit=10, window_seconds=60)), Depends(require_api_key)])
 async def chat_endpoint(req: ChatRequest, sid: str = Depends(get_session_id)):
@@ -549,7 +590,7 @@ async def incident_report(sid: str = Depends(get_session_id)):
     anomalies_data = await get_recent_anomalies(sid, 20)
     if not anomalies_data:
         return {"report": "No anomalies detected in the current monitoring window."}
-    report = await generate_incident_report(anomalies_data, 10)
+    report = await generate_incident_report(anomalies_data)
     return {"report": report}
 
 @app.get("/api/incidents/export", dependencies=[Depends(rate_limit("export", limit=10, window_seconds=60))])
@@ -633,6 +674,9 @@ async def _read_capped_body(request: Request, limit: int) -> bytes:
 async def _store_and_detect(sid: str, entries: list[dict], source: str) -> list[dict]:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     rows = [{**entry, "timestamp": now, "user_id": None, "metadata": {"source": source}} for entry in entries]
+    for row in rows:        # Postgres text cannot hold a null character
+        for key in ("service", "error_message"):
+            row[key] = row[key] and row[key].replace("\x00", "")
     await bulk_insert_logs(sid, rows)
     new_anomalies = await _detect_and_publish(sid, rows)
     shown = ("timestamp", "endpoint", "method", "status_code", "latency_ms", "error_message")
@@ -722,7 +766,7 @@ async def ingest_traces(request: Request, sid: str = Depends(get_session_id)):
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket, session: Optional[str] = None):
     sid = session or str(uuid.uuid4())
-    if not _SID_PATTERN.match(sid):
+    if not _SID_PATTERN.fullmatch(sid):
         await ws.close(code=1008)  # policy violation
         return
     # Browsers cannot set headers on a WebSocket, and a key in the address would

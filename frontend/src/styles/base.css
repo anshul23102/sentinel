@@ -87,3 +87,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
 }
+
+/* Nothing may make a phone page wider than the phone. "clip" keeps the sticky bar working. */
+#root { overflow-x: clip; }

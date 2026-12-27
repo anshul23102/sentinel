@@ -311,7 +311,7 @@ The interface is drawn like a lighthouse on a sea chart, because that is what Se
 | **Detection** | NumPy, scikit-learn (Isolation Forest), statsmodels (Holt) |
 | **Frontend** | React 19, Vite, hand-drawn SVG charts, self-hosted Sofia Sans |
 | **Storage** | PostgreSQL for durable logs and anomalies, Redis for hot sliding-window state and scenario control |
-| **Delivery** | Docker Compose, GitHub Actions, CodeQL, Dependabot, config for Vercel (frontend) and Railway (backend) |
+| **Delivery** | Docker Compose, GitHub Actions, CodeQL, Dependabot, hosted on Render (frontend) and Railway (backend) |
 
 ---
 

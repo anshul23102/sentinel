@@ -273,6 +273,7 @@ async def get_recent_logs(session_id: str, limit: int = 200, endpoint: str = Non
     limit = max(1, min(limit, MAX_ROW_LIMIT))
     async with _pool.acquire() as conn:
         if endpoint:
+            endpoint = endpoint.replace("\x00", "")     # Postgres text cannot hold one
             rows = await conn.fetch(
                 "SELECT * FROM logs WHERE session_id = $1 AND endpoint = $2 ORDER BY timestamp DESC LIMIT $3",
                 session_id, endpoint, limit
@@ -415,6 +416,14 @@ async def load_learned_models(session_id: str, kind: str) -> dict[str, dict]:
 async def prune_old_buckets(session_id: str, before_index: int):
     async with _pool.acquire() as conn:
         await conn.execute("DELETE FROM seasonal_buckets WHERE session_id = $1 AND bucket_index < $2", session_id, before_index)
+
+async def prune_abandoned(registered: list[str]) -> None:
+    """Remove what sessions left behind that no process remembers. The ages are
+    those a running session keeps anyway, with room to spare."""
+    async with _pool.acquire() as conn:
+        await conn.execute("DELETE FROM logs WHERE timestamp < $1", _cutoff(60))
+        for table, column in (("anomalies", "detected_at"), ("releases", "released_at"), ("seasonal_buckets", "recorded_at"), ("mutes", "until")):
+            await conn.execute(f"DELETE FROM {table} WHERE {column} < $1 AND session_id <> ALL($2)", _cutoff(1500), registered)
 
 async def delete_session_data(session_id: str):
     """Called when a session is reaped for inactivity — drops its rows so a

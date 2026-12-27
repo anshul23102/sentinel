@@ -131,7 +131,12 @@ async def reaper_loop(cleanup_fn, poll_interval: float = 30) -> None:
                 for t in entry["tasks"]:
                     t.cancel()
                 del _sessions[sid]
-                await cleanup_fn(sid)
+                try:
+                    await cleanup_fn(sid)
+                except Exception as exc:
+                    # The hourly sweep removes the rows. What must not happen is
+                    # this loop ending: sessions would then pile up until MAX_SESSIONS.
+                    print(f"[session] cleanup of {sid} failed: {type(exc).__name__}: {exc}", flush=True)
 
 
 def in_use(sid: str, within: float = 60) -> bool:

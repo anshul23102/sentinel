@@ -74,6 +74,12 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      # Without this, `up --wait` returns before nginx accepts connections.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
 volumes:
