@@ -126,7 +126,7 @@ export default function App() {
       <a className="skip" href="#main" onClick={e => { e.preventDefault(); main.current.focus() }}>Skip to content</a>
       <TopBar page={current} palette={palette} setPalette={setPalette} open={incidents.length} blind={coverage?.totals?.blind ?? 0}
               external={externalSession} connected={ws.connected && !ws.demoMode} onSearch={() => setFinding(true)} />
-      {ws.denied ? null : ws.demoMode ? <Notice>The Sentinel server is not answering, so these are made-up readings. It keeps trying to reconnect.</Notice>
+      {ws.denied ? null : ws.demoMode ? <Notice>{ws.waking ? 'The Sentinel server is waking up. Until it answers, these are made-up readings.' : 'The Sentinel server is not answering, so these are made-up readings. It keeps trying to reconnect.'}</Notice>
         : !ws.connected && Object.keys(health).length > 0 ? <Notice>Connection lost. The page shows the last readings and is reconnecting.</Notice> : null}
       <Muted mutes={ws.mutes.mutes} setMute={ws.setMute} />
       {worst && current !== 'now' && current !== 'incidents' && (

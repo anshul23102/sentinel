@@ -148,6 +148,10 @@ class TaskSupervisor:
                     # Task crashed
                     record.last_crashed = datetime.now(timezone.utc)
                     record.restart_count += 1
+                    if (record.last_crashed - record.last_started).total_seconds() > self._config.max_backoff:
+                        # It had recovered, so this is a new problem. Without this,
+                        # rare hiccups days apart would add up to the longest delay.
+                        record.backoff = self._config.initial_backoff
                     logger.error(
                         "Task crashed: %s | Exception: %s: %s | Restart count: %d",
                         name, type(exc).__name__, exc, record.restart_count

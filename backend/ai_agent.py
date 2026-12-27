@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -15,7 +16,10 @@ from prompt_guard import wrap_if_suspicious, SYSTEM_PROMPT_ADDENDUM
 # asyncio.Queue bridge for streaming; this is simpler and has no extra
 # moving parts, so it replaced that approach entirely.
 _api_key = os.environ.get("GROQ_API_KEY", "")
-client = AsyncGroq(api_key=_api_key) if _api_key else None
+# One quick retry only: waiting out a used-up allowance would hold a person, or
+# the queue of incidents behind this one, for a minute or more.
+_CLIENT_OPTIONS = {"max_retries": 1, "timeout": 30.0}
+client = AsyncGroq(api_key=_api_key, **_CLIENT_OPTIONS) if _api_key else None
 MODEL = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile was retired by Groq — see README/commit history
 
 def _get_client():
@@ -23,8 +27,16 @@ def _get_client():
     if client is None:
         _api_key = os.environ.get("GROQ_API_KEY", "")
         if _api_key:
-            client = AsyncGroq(api_key=_api_key)
+            client = AsyncGroq(api_key=_api_key, **_CLIENT_OPTIONS)
     return client
+
+# A cascade opens many incidents at once. Explaining them all at the same moment
+# would use up the model's allowance per minute, so the rest wait their turn.
+MAX_PARALLEL_ANALYSES = 2
+_analysis_slots = asyncio.Semaphore(MAX_PARALLEL_ANALYSES)
+
+MAX_HISTORY_CHARS = 4000        # per earlier message
+MAX_REPORT_INCIDENTS = 12
 
 BASE_SYSTEM_PROMPT = """You are Sentinel, an expert SRE AI embedded inside a live API monitoring dashboard.
 You have real-time access to API health, error rates, latency metrics, and anomaly logs.
@@ -51,6 +63,7 @@ How to read the data:
 - A cascade's "origin" is an estimate, not a proven cause: the endpoint that changed most relative to its own normal, after setting aside callers whose trouble is accounted for by something they call.
 - A release shortly before an incident is a strong lead, not proof. Say what would confirm it, such as rolling back and watching.
 - "Blind spots" lists failures Sentinel could NOT detect in time at the moment. When asked whether everything is fine, a healthy endpoint with a blind spot is "nothing seen, but this would be missed", not "fine".
+- Sentinel only observes. Never offer changes to its alert thresholds or sensitivity as a way to fix an incident.
 - Separate what the numbers show from what you infer. If the logs do not show a cause, say what to check to find it.""" + SYSTEM_PROMPT_ADDENDUM
 
 def _source_note(sid: str) -> str:
@@ -61,6 +74,8 @@ def _source_note(sid: str) -> str:
 def _compact(data) -> str:
     """No indentation: whitespace counts against the model's token allowance."""
     return json.dumps(data, separators=(",", ":"), default=str)
+
+EMPTY_ANSWER = "The AI model returned an empty answer. Please try again."
 
 def _apology(exc: Exception) -> str:
     """What the person sees when the model fails. The real reason is logged and
@@ -113,13 +128,13 @@ async def analyze_anomaly(sid: str, anomaly: dict, recent_logs: list[dict]) -> d
 Description: {anomaly['description']}
 Detected at: {anomaly['detected_at']}
 
-Statistical evidence: {json.dumps(anomaly.get('root_cause_chain', []))}
+Statistical evidence: {_compact(anomaly.get('root_cause_chain', []))}
 
 System health at detection:
-{json.dumps(health, indent=2)}
+{_compact(health)}
 
 Log data for {subject} (most recent requests):
-{json.dumps(log_summary, indent=2)}
+{_compact(log_summary)}
 
 Give a sharp SRE diagnosis: what is actually happening, why, and the top 3 immediate actions to resolve it.
 Be specific to this anomaly and use actual numbers from the logs. Plain short sentences, no arrows or em dashes. Under 200 words."""
@@ -128,7 +143,8 @@ Be specific to this anomaly and use actual numbers from the logs. Plain short se
     try:
         if not _get_client():
             raise RuntimeError("GROQ_API_KEY not configured")
-        analysis = await _generate(prompt, system=BASE_SYSTEM_PROMPT + _source_note(sid))
+        async with _analysis_slots:
+            analysis = await _generate(prompt, system=BASE_SYSTEM_PROMPT + _source_note(sid))
         if not analysis:
             raise RuntimeError("empty response")
     except Exception as e:
@@ -160,14 +176,17 @@ def _clean_history(conversation_history: list[dict]) -> list[dict]:
     dicts; indexing `msg["role"]`/`msg["content"]` on a malformed item raised a
     KeyError that surfaced as an unhandled 500. Skip anything that isn't a dict
     with string role+content so one bad entry can't crash the request (#70).
+
+    Only the two sides of a conversation are accepted: a caller who could add a
+    "system" message would be rewriting the assistant's instructions.
     """
     cleaned = []
     for msg in (conversation_history or [])[-8:]:
         if not isinstance(msg, dict):
             continue
         role, content = msg.get("role"), msg.get("content")
-        if isinstance(role, str) and isinstance(content, str):
-            cleaned.append({"role": role, "content": content})
+        if role in ("user", "assistant") and isinstance(content, str):
+            cleaned.append({"role": role, "content": content[:MAX_HISTORY_CHARS]})
     return cleaned
 
 
@@ -197,10 +216,14 @@ async def chat_stream(sid: str, message: str, conversation_history: list[dict]):
             reasoning_effort="low",
             stream=True,
         )
+        answered = False
         async for chunk in stream:
-            delta = chunk.choices[0].delta.content
+            delta = chunk.choices[0].delta.content if chunk.choices else None
             if delta:
+                answered = True
                 yield delta
+        if not answered:
+            yield EMPTY_ANSWER
     except Exception as e:
         yield _apology(e)
 
@@ -234,19 +257,26 @@ async def chat(sid: str, message: str, conversation_history: list[dict]) -> str:
         )
     except Exception as e:
         return _apology(e)
-    return response.choices[0].message.content
+    return response.choices[0].message.content or EMPTY_ANSWER
 
-async def generate_incident_report(anomalies: list[dict], duration_minutes: int) -> str:
-    prompt = f"""Generate a concise incident report for the following anomalies detected over {duration_minutes} minutes:
+_REPORT_KEYS = ("detected_at", "resolved_at", "severity", "anomaly_type", "endpoint", "description", "origin", "affected_endpoints", "release")
 
-{json.dumps(anomalies, indent=2)}
+async def generate_incident_report(anomalies: list[dict]) -> str:
+    """A report on the latest incidents, given newest first. Only the facts are
+    sent: with every stored explanation included, a single report was larger
+    than the model's free allowance for a whole minute."""
+    latest = sorted(anomalies, key=lambda a: a["detected_at"])[-MAX_REPORT_INCIDENTS:]
+    facts = [{k: a[k] for k in _REPORT_KEYS if a.get(k)} for a in latest]
+    for fact, incident in list(zip(facts, latest))[-4:]:
+        if explained := (incident.get("analysis") or {}).get("analysis"):
+            fact["earlier_ai_explanation"] = explained[:500]
+    prompt = f"""Write one concise incident report that covers all {len(facts)} of these alerts together, oldest first below. Several alerts close together usually describe the same event, so do not report on each one separately. All times are UTC. An alert without resolved_at is still open.
 
-Format:
+{_compact(facts)}
+
+Use each of these headings exactly once:
 ## Incident Summary
 [1-2 sentences]
-
-## Timeline
-[Key events with timestamps]
 
 ## Root Cause
 [Most likely cause with evidence]
@@ -255,14 +285,39 @@ Format:
 [Services affected, estimated user impact]
 
 ## Resolution Steps
-[Numbered steps taken or recommended]
+[Numbered steps recommended. Nothing is known about steps already taken]
 
 ## Prevention
 [2-3 specific actions to prevent recurrence]
 
-Keep it engineering-focused, under 400 words."""
+Use only the facts above. Never state an action, event, person or time that is not in them, and say so when the cause is not known. Do not write a timeline, it is added separately. Plain short sentences, engineering-focused, under 350 words."""
 
-    return await _generate(prompt, max_tokens=800)
+    try:
+        if not _get_client():
+            raise RuntimeError("GROQ_API_KEY not configured")
+        if report := await _generate(prompt, max_tokens=1200):
+            # Written from the records, because a model asked for a timeline made
+            # up plausible events, such as an engineer being paged.
+            return report.strip() + "\n\n" + _timeline(latest)
+        raise RuntimeError("empty response")
+    except Exception as e:
+        print(f"[AI] using measured report instead: {type(e).__name__}: {e}")
+        return _measured_report(latest)
+
+def _measured_report(incidents: list[dict]) -> str:
+    """The same report without a model: what happened, when, and what is still open."""
+    still = [a for a in incidents if not a.get("resolved_at")]
+    where = sorted({e for a in incidents for e in (a.get("affected_endpoints") or [a["endpoint"]])})
+    lines = ["## Incident report", "The AI model is not available right now, so this was written without the AI, from the measurements alone.", "",
+             f"{len(incidents)} incident{'s' if len(incidents) != 1 else ''}, {len(still)} still open. Endpoints affected: {', '.join(where)}."]
+    return "\n".join(lines) + "\n\n" + _timeline(incidents)
+
+def _timeline(incidents: list[dict]) -> str:
+    lines = ["## Timeline (UTC)"]
+    for a in incidents:
+        end = f"over at {a['resolved_at'].replace('T', ' ')}" if a.get("resolved_at") else "still open"
+        lines.append(f"- {a['detected_at'].replace('T', ' ')}, {a['severity']}, {a['endpoint']}, {end}. {a['description']}")
+    return "\n".join(lines)
 
 def _summarize_logs(logs: list[dict], endpoint: str) -> dict:
     endpoint_logs = [entry for entry in logs if entry["endpoint"] == endpoint]

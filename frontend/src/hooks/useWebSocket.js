@@ -72,6 +72,9 @@ const WS_URL = BACKEND.replace(/^http/, 'ws') + `/ws?session=${SESSION_ID}`
 // How long to wait for a real backend before switching to demo mode (ms)
 const DEMO_FALLBACK_MS = 8000
 
+// A sleeping server needs a moment to start. Until then it is waking up, not broken.
+const WAKING_MS = 60000
+
 // How far back Now can be rewound: five minutes, a snapshot every five seconds
 const SNAPSHOTS = 60, SECONDS = 300
 
@@ -87,6 +90,7 @@ export function useWebSocket() {
   const [denied,          setDenied]          = useState(false)
   const [drill,           setDrill]           = useState(null)  // { scenario, startedAt, noticedAt }
   const [demoMode,        setDemoMode]        = useState(false)
+  const [waking,          setWaking]          = useState(true)   // never reached yet, and not for long
   const [health,          setHealth]          = useState({})
   const [healthHistory,   setHealthHistory]   = useState([])
   const [anomalies,       setAnomalies]       = useState([])
@@ -240,6 +244,7 @@ export function useWebSocket() {
         }
         stopDemoMode()
         setConnected(true)
+        setWaking(false)
         setDenied(false)
         fetchTimeseries()
         fetchHistory()
@@ -361,6 +366,7 @@ export function useWebSocket() {
       demoTimer.current = null
     }, DEMO_FALLBACK_MS)
     reconnectTimer = setTimeout(connect, 0)
+    const wakingTimer = setTimeout(() => setWaking(false), WAKING_MS)
 
     document.addEventListener("visibilitychange",handleVisibilityChange)
 
@@ -368,6 +374,7 @@ export function useWebSocket() {
     return () => {
       disposed = true
       clearTimeout(reconnectTimer)
+      clearTimeout(wakingTimer)
       document.removeEventListener("visibilitychange",handleVisibilityChange)
       const socketToClose = ws.current
       ws.current = null  // marks socketToClose as stale before its async onclose fires
@@ -459,11 +466,13 @@ export function useWebSocket() {
       method: 'POST',
       headers: sessionHeaders(),
     })
+    if (r.status === 429) return { report: 'That was a lot of reports at once. Try again in a minute.' }
+    if (!r.ok) throw new Error('The report could not be written.')
     return r.json()
   }, [])
 
   return {
-    connected, denied, releases, mutes, setMute, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
+    connected, waking, denied, releases, mutes, setMute, demoMode, drill, health, healthHistory, anomalies, aiAnalyses, coverage,
     timeseries, currentScenario, recentLogs, liveStats,
     externalSession: SESSION_ID.startsWith('live-'),
     // Who calls whom: read from traces, or known in advance for the practice shop.
