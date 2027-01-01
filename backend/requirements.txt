@@ -7,4 +7,4 @@ redis==8.2.1
 numpy==2.5.5
 scikit-learn==1.10.0
 statsmodels==0.15.0
-httpx==0.28.1
+httpx==0.29.0
