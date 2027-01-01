@@ -4,7 +4,7 @@ groq>=1.7.0
 python-dotenv==1.2.4
 asyncpg==0.32.0
 redis==8.2.1
-numpy==2.5.5
+numpy==2.6.0
 scikit-learn==1.10.0
 statsmodels==0.15.0
 httpx==0.28.1
